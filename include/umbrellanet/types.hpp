@@ -53,12 +53,20 @@ struct ServerOptions {
     bool auto_register_on_login = true;
     bool verbose_wire_log = false;
 
+    // Optional external account store hook (e.g. OpenMedius PostgreSQL AccountStore).
+    // Returns true if registration/authentication is allowed.
+    using AccountDbCallback = std::function<bool(std::string_view username, std::string_view password, bool is_register)>;
+    AccountDbCallback account_db_callback;
+
     std::string f1_top_infor =
         "<BODY><LF=1><SIZE=3><COLOR=3><CENTER>UmbrellaNet - Resident Evil Outbreak<BR>"
-        "<SIZE=2><COLOR=0>US SNAP & JP Cross-Region Server Online.<END>";
+        "<SIZE=2><COLOR=2>US SNAP & JP Cross-Region Server Online.<END>";
     std::string f2_top_infor =
         "<BODY><LF=1><SIZE=3><COLOR=3><CENTER>UmbrellaNet - Outbreak File #2<BR>"
-        "<SIZE=2><COLOR=0>US / PAL SNAP & JP Cross-Region Server Online.<END>";
+        "<SIZE=2><COLOR=2>US / PAL SNAP & JP Cross-Region Server Online.<END>";
+    std::string f1_database =
+        "<BODY><LF=1><SIZE=3><COLOR=3><CENTER>UmbrellaNet Database<BR>"
+        "<SIZE=2><COLOR=2>Outbreak File #1 US & JP Cross-Region Server.<END>";
     std::string f1_motd = "<BODY><CENTER>Welcome to UmbrellaNet (Outbreak File 1)<END>";
     std::string f2_motd = "<BODY><CENTER>Welcome to UmbrellaNet (Outbreak File #2)<END>";
 };
@@ -82,8 +90,26 @@ struct PlayerSessionView {
     GameTitle game = GameTitle::File1;
     ClientRegion region = ClientRegion::NtscU;
     TransportKind transport = TransportKind::SnapUdp;
+    std::uint32_t channel_oid = 0;
     std::uint32_t room_oid = 0;
+    std::string channel_name;
+    std::string room_name;
+    std::string scenario_name;
+    std::uint32_t peer_ip = 0;
+    std::uint64_t connected_s = 0;
     bool in_game = false;
+};
+
+struct RoomMemberSummary {
+    std::uint32_t user_id = 0;
+    std::string username;
+    std::string nickname;
+    ClientRegion region = ClientRegion::NtscU;
+    TransportKind transport = TransportKind::SnapUdp;
+    std::int16_t character_id = -1;
+    std::int16_t character_kind = 0;
+    bool is_host = false;
+    bool in_game_connected = false;
 };
 
 struct RoomSummaryView {
@@ -93,12 +119,22 @@ struct RoomSummaryView {
     std::uint16_t area_id = 0;
     std::uint16_t slot_id = 0;
     std::string name;
+    std::string town_name;
+    std::string area_name;
+    std::string scenario_name;
+    ClientRegion host_region = ClientRegion::NtscU;
+    std::string host_name;
     std::uint32_t cur_players = 0;
     std::uint32_t max_players = 4;
     std::uint16_t scenario_id = 0;
     std::uint8_t difficulty = 0;
     bool has_password = false;
+    bool friendly_fire = false;
+    bool nightmare = false;
+    bool infinity = false;
     bool in_game = false;
+    std::uint64_t age_s = 0;
+    std::vector<RoomMemberSummary> members;
 };
 
 struct GameModuleSnapshot {

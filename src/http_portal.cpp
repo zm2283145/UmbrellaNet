@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "umbrellanet/http_portal.hpp"
+#include "umbrellanet/reweb_bg.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -229,13 +230,24 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
         return;
     }
 
+    if (path == "/reweb/bg.png") {
+        const std::string hdr =
+            "HTTP/1.0 200 OK\r\nContent-Type: image/png\r\nContent-Length: " +
+            std::to_string(sizeof(kRewebBgPng)) + "\r\nConnection: close\r\n\r\n";
+        tcp_.send(conn_id, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(hdr.data()), hdr.size()));
+        tcp_.send(conn_id, std::span<const std::uint8_t>(kRewebBgPng, sizeof(kRewebBgPng)));
+        tcp_.close_after_write(conn_id);
+        return;
+    }
+
     // --- US & PAL Mini-Browser Account Registration (regweb.reo.capcom.sf.yav4.com/reweb/index.jsp) ---
     if (path == "/reweb/index.jsp" || path == "/reweb/" || path == "/") {
         const std::string html =
             "<HTML><HEAD><TITLE>UmbrellaNet Account Registration</TITLE></HEAD>"
             "<!--<GAME-STYLE>\"BACK=ON:AMUSA_MENU_BACK\"</GAME-STYLE>-->"
             "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66CCFF\">"
-            "<CENTER><H3>UMBRELLANET ACCOUNT PORTAL</H3>"
+            "<CENTER><IMG SRC=\"http://regweb.reo.capcom.sf.yav4.com/reweb/bg.png\" WIDTH=\"256\" HEIGHT=\"112\"><BR>"
+            "<H3>UMBRELLANET ACCOUNT PORTAL</H3>"
             "<P>Create or update your Resident Evil Outbreak SNAP login:</P>"
             "<FORM METHOD=\"POST\" ACTION=\"/reweb/register\">"
             "<TABLE BORDER=\"0\" CELLPADDING=\"4\">"
@@ -270,6 +282,17 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
                       true);
             return;
         }
+        if (opts_.account_db_callback && !opts_.account_db_callback(user, pass, true)) {
+            send_http(conn_id,
+                      200,
+                      "OK",
+                      "text/html",
+                      "<HTML><BODY BACKGROUND=\"/reweb/bg.png\" BGCOLOR=\"#000000\" TEXT=\"#FF6666\"><CENTER>"
+                      "<P>Account error: invalid name/password or wrong password for existing account.</P>"
+                      "<A HREF=\"/reweb/index.jsp\">Back</A></CENTER></BODY></HTML>",
+                      true);
+            return;
+        }
         world_.register_or_update_account(user, pass);
         // Verified against SLUS_207.65 (0x005ACE5C, 0x005AD0EC..0x005AD154, 0x00597024..0x00597124),
         // SLUS_209.84 (0x005C726C..0x005C72D4), and SLES_533.19 (0x005E7514..0x005E7564):
@@ -287,6 +310,7 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
             "<TITLE>Account Saved</TITLE></HEAD>"
             "<!--<GAME-STYLE>\"BACK=ON:AMUSA_MENU_BACK\"</GAME-STYLE>-->"
             "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66FF99\"><CENTER>"
+            "<IMG SRC=\"http://regweb.reo.capcom.sf.yav4.com/reweb/bg.png\" WIDTH=\"256\" HEIGHT=\"112\"><BR>"
             "<H3>ACCOUNT SAVED</H3>"
             "<P>User ID: " +
             escaped_u +
@@ -311,6 +335,13 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
                 auto kv = parse_form_kv(body);
                 const std::string user = kv["username"];
                 const std::string pass = kv["password"];
+                if (opts_.account_db_callback && !opts_.account_db_callback(user, pass, opts_.auto_register_on_login)) {
+                    const std::string err_html =
+                        "<html><head><!--CRS-error--></head>"
+                        "<!--<CSV>\"102-0002\",\"Invalid ID or password\",</CSV>--></html>";
+                    send_http(conn_id, 200, "OK", "text/html; charset=EUC-JP", err_html, true);
+                    return;
+                }
                 const auto auth = world_.authenticate(user, pass, opts_.auto_register_on_login);
                 if (!auth.account) {
                     const std::string err_html =

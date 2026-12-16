@@ -108,7 +108,19 @@ Offset  Size  Type     Field          Description
 1. **Client `cmd 0x2C` (`92`B, `flags=0x3000`)**: `auth_user[32]` (`"%s@cei-auth"` / `"%s@cee-auth"`), `u32_be app_id`, `u32_be sku_flags`, `handle[16]` (`'-'` padded), `zeros[36]`.
 2. **Server `cmd 0x2D` (`320`B, `flags=0x3000`)**: Blowfish-ECB encrypted (`BF_encrypt` over big-endian `u32` pairs) using key `password` (when skipping `cmd 0x40`) or `"SNAP-SWAN"` (after `0x40`/`0x41` SHA-1 challenge):
    `username[40]`, `u32_be lobby_ipv4`, `u32_be lobby_port (9090)`, `u32_be auth_port (9090)`, `u32_be ticket_len`, `u32_be user_id`, `ticket[260]`. (Auth failure sends `cmd 0x2E` `[u16_be 9090][u16_be 0][u32_be err_code]`.)
-3. **Client `cmd 0x01` (`548`B, `flags=0x3000`)**: Sends `ticket`, `app_id`, `handle[16]`, `profile[240]`. Server resets client's reliable TX/RX sequences to `0`.
+3. **Client `cmd 0x01` (`550`B = `0x226`, `flags=0x3000`)**: Built by `kkLogin` (`0x001E0DF0..0x001E0F70`), `kkRecvAuthTicket` (`0x001DEF94..0x001DF014`), and `kkSendAuthTicket` (`0x001DC400..0x001DC5F4`):
+   - `+0x00..+0x03`: `u32` host
+   - `+0x04..+0x07`: `u32_be init_profile_len` (`240` = `0xF0`)
+   - `+0x08..+0x0B`: `u32_be vendor_id` (`100`)
+   - `+0x0C..+0x0D`: `u16_be local_port` (`2000`)
+   - `+0x0E..+0x0F`: `u16_be subvendor`
+   - `+0x10..+0x1F`: `char handle_16[16]` (`'-'` padded)
+   - `+0x20..+0x23`: `u32_be sku_word` (e.g. `0x0000CAE0`)
+   - `+0x24..+0x27`: `u32_be ticket_len`
+   - `+0x28..+0x127`: `u8 ticket[256]`
+   - `+0x128..+0x217`: `u8 init_profile[240]` (`296..535`)
+   - `+0x218..+0x225`: `14`B TLV table (`[u16_be count = 2]`, `"RM"`, `"CL"`).
+   Server resets client's reliable TX/RX sequences to `0`.
 4. **Server `cmd 0x29` (`12`B, `flags=0xB000`, `seq=0`)**: `[u32_be 9090][u32_be 1][u32_be session_id]`.
 
 ### Command Reply Routing (`cmd 0x28` vs Direct Opcodes)

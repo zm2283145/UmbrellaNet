@@ -45,6 +45,7 @@ public:
 
     // Direct access to WorldState for administrative actions or test fixtures (guarded internally by mutex).
     AccountRecord* create_or_update_account(std::string_view username, std::string_view password);
+    void set_top_infor(std::string f1, std::string f2);
 
 private:
     ServerSnapshot snapshot_locked() const;

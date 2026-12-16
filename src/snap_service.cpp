@@ -176,6 +176,7 @@ void SnapService::poll() {
 
 std::vector<PlayerSessionView> SnapService::active_players(GameTitle game) const {
     std::vector<PlayerSessionView> out;
+    const std::uint64_t now_ms = steady_millis();
     for (const auto& [sid, s] : sessions_) {
         if (s.game != game) continue;
         PlayerSessionView v;
@@ -185,7 +186,10 @@ std::vector<PlayerSessionView> SnapService::active_players(GameTitle game) const
         v.game = s.game;
         v.region = s.region;
         v.transport = TransportKind::SnapUdp;
+        v.channel_oid = s.current_channel_oid;
         v.room_oid = s.current_room_oid;
+        v.peer_ip = s.peer_ip;
+        v.connected_s = (now_ms > s.created_ms && s.created_ms > 0) ? ((now_ms - s.created_ms) / 1000u) : 0u;
         v.in_game = s.in_game;
         out.push_back(std::move(v));
     }
@@ -374,9 +378,11 @@ void SnapService::handle_datagram(std::uint32_t peer_ip,
                 send_pure_ack(*sess, sess->last_acked_rx_seq);
                 continue;
             }
-            sess->has_rel_rx = true;
-            sess->last_acked_rx_seq = pkt.seq;
-            sess->expected_rel_rx_seq = pkt.seq + 1u;
+            if (pkt.seq - sess->expected_rel_rx_seq <= 1024u) {
+                sess->has_rel_rx = true;
+                sess->last_acked_rx_seq = pkt.seq;
+                sess->expected_rel_rx_seq = pkt.seq + 1u;
+            }
             // Always send immediate ACK (and piggyback on any synchronous response) so kkClient never stalls.
             send_pure_ack(*sess, pkt.seq);
         }
@@ -433,6 +439,9 @@ void SnapService::handle_auth_request(std::uint32_t peer_ip, std::uint16_t peer_
         // "SNAP-SWAN"!! Then we send cmd 0x2D encrypted with "SNAP-SWAN", and the PS2 logs in with ANY password on
         // first boot with ZERO regweb step needed!!
         acc = world_.register_or_update_account(auth_user, "");
+        if (acc && opts_.account_db_callback) {
+            opts_.account_db_callback(acc->username, "", true);
+        }
     }
 
     if (!acc) {
@@ -577,13 +586,48 @@ void SnapService::send_auth_ticket(std::uint32_t peer_ip,
 }
 
 void SnapService::handle_ticket_login(std::uint32_t peer_ip, std::uint16_t peer_port, const WirePacket& pkt) {
-    // Support both 548B (0x224) Outbreak ticket login and compact test ticket login
+    // Support 550B (0x226) retail PS2 Outbreak cmd 0x01 layout as well as synthetic test layouts.
     std::string ticket_str;
     std::string handle_16;
     std::array<std::uint8_t, 240> init_profile{};
     bool has_init_profile = false;
 
-    if (pkt.payload.size() >= 0x210u) {
+    if (pkt.payload.size() >= 0x218u && read_u32_be(pkt.payload.data() + 4u) == 240u) {
+        // Retail PS2 Outbreak (SLUS_207.65 kkLogin 0x001E0DF0..0x001E0F70 + kkRecvAuthTicket 0x001DEF94..0x001DF014,
+        // 550B = 0x226 total):
+        //   +0x00..+0x03: u32 host
+        //   +0x04..+0x07: u32_be init_profile_len (240)
+        //   +0x08..+0x0B: u32_be vendor (100)
+        //   +0x0C..+0x0D: u16_be port
+        //   +0x0E..+0x0F: u16_be subvendor
+        //   +0x10..+0x1F: char handle_16[16]
+        //   +0x20..+0x23: u32_be sku_word (e.g. 0x0000CAE0)
+        //   +0x24..+0x27: u32_be ticket_len
+        //   +0x28..+0x127: u8 ticket[256]
+        //   +0x128..+0x217: u8 init_profile[240]
+        //   +0x218..+0x225: 14B TLV ("RM", "CL")
+        handle_16 = strip_snap_handle_dashes(read_fixed_cstr(pkt.payload.data() + 0x10u, 16u));
+        const std::uint32_t raw_tlen = read_u32_be(pkt.payload.data() + 0x24u);
+        if (raw_tlen > 0u && raw_tlen <= 256u) {
+            ticket_str.assign(reinterpret_cast<const char*>(pkt.payload.data() + 0x28u), raw_tlen);
+        }
+        std::memcpy(init_profile.data(), pkt.payload.data() + 0x128u, 240u);
+        has_init_profile = true;
+
+        if (log_ && opts_.verbose_wire_log) {
+            log_("[snap] cmd=0x01 550B handle=" + handle_16 + " tlen=" + std::to_string(raw_tlen) +
+                 " ticket=" + ticket_str);
+        }
+        if (ticket_str.empty() || pending_tickets_.find(ticket_str) == pending_tickets_.end()) {
+            const std::string_view full(reinterpret_cast<const char*>(pkt.payload.data()), pkt.payload.size());
+            for (const auto& [tkey, p] : pending_tickets_) {
+                if (full.find(tkey) != std::string_view::npos || p.clean_user == handle_16) {
+                    ticket_str = tkey;
+                    break;
+                }
+            }
+        }
+    } else if (pkt.payload.size() >= 0x210u) {
         const std::uint32_t tlen = std::min<std::uint32_t>(read_u32_be(pkt.payload.data()), 260u);
         ticket_str.assign(reinterpret_cast<const char*>(pkt.payload.data() + 4u), tlen);
         handle_16 = strip_snap_handle_dashes(read_fixed_cstr(pkt.payload.data() + 0x110u, 16u));
@@ -621,7 +665,8 @@ void SnapService::handle_ticket_login(std::uint32_t peer_ip, std::uint16_t peer_
     sess.region = pending.region;
     sess.peer_ip = peer_ip;
     sess.peer_port = peer_port;
-    sess.last_seen_ms = steady_millis();
+    sess.created_ms = steady_millis();
+    sess.last_seen_ms = sess.created_ms;
 
     const std::uint32_t sid = sess.session_id;
     auto [sit, _] = sessions_.emplace(sid, std::move(sess));
@@ -979,9 +1024,8 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
 
     case 0x0Au: {  // Get Member List -> direct cmd = 0x0A (corr = 0, 12 + count * 264B)
         const bool is_chan = (pkt.flags & kFlagChanScope) != 0u;
-        const std::uint32_t oid =
-            (pkt.payload.size() >= 4u) ? read_u32_be(pkt.payload.data())
-                                       : (is_chan ? sess.current_channel_oid : sess.current_room_oid);
+        std::uint32_t oid = (pkt.payload.size() >= 4u) ? read_u32_be(pkt.payload.data()) : 0u;
+        if (oid == 0u) oid = is_chan ? sess.current_channel_oid : sess.current_room_oid;
         std::vector<RoomMember> list;
         if (is_chan) {
             for (const auto& [sid, s] : sessions_) {

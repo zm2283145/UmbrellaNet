@@ -87,6 +87,7 @@ private:
         bool has_rel_rx = false;
         std::uint32_t last_acked_rx_seq = 0;
         std::uint32_t unrel_tx_seq = 0;
+        std::uint64_t created_ms = 0;
         std::uint64_t last_seen_ms = 0;
         std::vector<RetransmitEntry> tx_window;
     };

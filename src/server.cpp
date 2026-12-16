@@ -230,6 +230,12 @@ AccountRecord* UmbrellaNetServer::create_or_update_account(std::string_view user
     return world_.register_or_update_account(username, password);
 }
 
+void UmbrellaNetServer::set_top_infor(std::string f1, std::string f2) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!f1.empty()) opts_.f1_top_infor = std::move(f1);
+    if (!f2.empty()) opts_.f2_top_infor = std::move(f2);
+}
+
 ServerSnapshot UmbrellaNetServer::snapshot() const {
     std::lock_guard<std::mutex> lk(mu_);
     return snapshot_locked();
@@ -242,6 +248,33 @@ ServerSnapshot UmbrellaNetServer::snapshot_locked() const {
     s.ports = ports_;
     s.registered_accounts = world_.account_count();
 
+    auto scenario_name_for = [](GameTitle title, std::uint16_t sid) -> std::string {
+        if (title == GameTitle::File1) {
+            switch (sid) {
+            case 1: return "Outbreak";
+            case 2: return "Below Freezing Point";
+            case 3: return "The Hive";
+            case 4: return "Hellfire";
+            case 5: return "Decisions, Decisions";
+            default: return {};
+            }
+        }
+        switch (sid) {
+        case 1: return "Wild Things";
+        case 2: return "Underbelly";
+        case 3: return "Flashback";
+        case 4: return "Desperate Times";
+        case 5: return "End of the Road";
+        case 6: return "Elimination 1";
+        case 7: return "Elimination 2";
+        case 8: return "Elimination 3";
+        case 9: return "Showdown 1";
+        case 10: return "Showdown 2";
+        case 11: return "Showdown 3";
+        default: return {};
+        }
+    };
+
     auto fill_mod = [&](GameTitle title, GameModuleSnapshot& out, bool enabled, const JpTitleService* jp) {
         out.module_id = game_module_id(title);
         out.enabled = enabled;
@@ -253,8 +286,41 @@ ServerSnapshot UmbrellaNetServer::snapshot_locked() const {
             auto jp_pl = jp->active_players();
             out.players.insert(out.players.end(), jp_pl.begin(), jp_pl.end());
         }
+        for (auto& pv : out.players) {
+            const GameRoom* rm = pv.room_oid ? world_.find_room_by_oid(pv.room_oid) : nullptr;
+            const AreaChannel* ch = pv.channel_oid ? world_.find_channel_by_oid(pv.channel_oid) : nullptr;
+            if (!ch && rm) {
+                ch = world_.find_channel_by_plaza_area(title, rm->plaza_id, rm->area_id);
+                if (ch) pv.channel_oid = ch->channel_oid;
+            }
+            if (ch) {
+                if (ch->plaza_id == 0) {
+                    pv.channel_name = "Mode Gate";
+                } else if (title == GameTitle::File1) {
+                    const char* town = (ch->plaza_id == 1) ? "Down Town" : "Up Town";
+                    pv.channel_name = std::string(town) + " / Area " + std::to_string(ch->area_id);
+                } else {
+                    std::string plaza_name = "Plaza " + std::to_string(ch->plaza_id);
+                    for (const auto& pd : world_.plazas(title)) {
+                        if (pd.plaza_id == ch->plaza_id && !pd.display_name.empty()) {
+                            plaza_name = pd.display_name;
+                            break;
+                        }
+                    }
+                    pv.channel_name = plaza_name + " / Area " + std::to_string(ch->area_id);
+                }
+            } else {
+                pv.channel_name = (title == GameTitle::File2) ? "Outbreak File #2 Lobby" : "Outbreak Lobby";
+            }
+            if (rm) {
+                pv.room_name = rm->name;
+                pv.scenario_name = scenario_name_for(title, rm->scenario_id);
+                pv.in_game = pv.in_game || (rm->jp_status == 4u) || ((rm->room_stat & 0x40000000u) != 0u);
+            }
+        }
         out.online_players = out.players.size();
 
+        const std::uint64_t now_ms = steady_millis();
         for (const auto& p : world_.plazas(title)) {
             for (std::uint16_t a = 1; a <= p.area_count; ++a) {
                 const AreaChannel* ch = world_.find_channel_by_plaza_area(title, p.plaza_id, a);
@@ -267,12 +333,55 @@ ServerSnapshot UmbrellaNetServer::snapshot_locked() const {
                     rv.area_id = rm->area_id;
                     rv.slot_id = rm->slot_id;
                     rv.name = rm->name;
+                    if (title == GameTitle::File1) {
+                        rv.town_name = (rm->plaza_id == 1) ? "Down Town" : "Up Town";
+                    } else {
+                        rv.town_name = !p.display_name.empty() ? p.display_name : ("Plaza " + std::to_string(rm->plaza_id));
+                    }
+                    rv.area_name = "Area " + std::to_string(rm->area_id);
+                    rv.scenario_name = scenario_name_for(title, rm->scenario_id);
                     rv.cur_players = static_cast<std::uint32_t>(rm->members.size());
                     rv.max_players = rm->max_players;
                     rv.scenario_id = rm->scenario_id;
                     rv.difficulty = rm->difficulty;
                     rv.has_password = !rm->password.empty();
+                    rv.friendly_fire = (rm->friendly_fire != 0);
+                    rv.nightmare = (rm->nightmare != 0);
+                    rv.infinity = (rm->infinity != 0);
                     rv.in_game = (rm->jp_status == 4u) || ((rm->room_stat & 0x40000000u) != 0u);
+                    rv.age_s = (now_ms > rm->created_ms && rm->created_ms > 0) ? ((now_ms - rm->created_ms) / 1000u) : 0u;
+                    for (std::size_t mi = 0; mi < rm->members.size(); ++mi) {
+                        const auto& m = rm->members[mi];
+                        const AccountRecord* acc = world_.find_account_by_id(m.user_id);
+                        RoomMemberSummary ms;
+                        ms.user_id = m.user_id;
+                        ms.username = acc ? acc->username : m.handle_16;
+                        ms.nickname = !m.handle_16.empty() ? m.handle_16 : ms.username;
+                        ms.region = m.region;
+                        ms.transport = m.transport;
+                        ms.is_host = (mi == 0);
+                        ms.in_game_connected = m.in_game_connected;
+                        bool has_mini = false;
+                        for (std::size_t k = 0xC8u; k <= 0xCFu; ++k) {
+                            if (m.profile[k] != 0u) {
+                                has_mini = true;
+                                break;
+                            }
+                        }
+                        if (has_mini) {
+                            ms.character_id = static_cast<std::int16_t>(
+                                static_cast<std::uint16_t>(m.profile[0xC8]) |
+                                (static_cast<std::uint16_t>(m.profile[0xC9]) << 8));
+                            ms.character_kind = static_cast<std::int16_t>(
+                                static_cast<std::uint16_t>(m.profile[0xCA]) |
+                                (static_cast<std::uint16_t>(m.profile[0xCB]) << 8));
+                        }
+                        if (ms.is_host) {
+                            rv.host_region = m.region;
+                            rv.host_name = !ms.nickname.empty() ? ms.nickname : ms.username;
+                        }
+                        rv.members.push_back(std::move(ms));
+                    }
                     if (rv.in_game) ++out.active_matches;
                     else ++out.open_rooms;
                     out.rooms.push_back(std::move(rv));

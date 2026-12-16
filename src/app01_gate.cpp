@@ -144,6 +144,7 @@ void App01Gate::send_packet(ClientSession& sess,
 }
 
 std::string App01Gate::notice_body_for_path(std::string_view path) const {
+    if (path.find("DATABASE") != std::string_view::npos) return opts_.f1_database;
     if (path.find("TOP_INFOR") == std::string_view::npos) return {};
     if (path.starts_with("04/") || path.starts_with("06/")) return opts_.f2_top_infor;
     return opts_.f1_top_infor;

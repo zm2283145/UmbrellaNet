@@ -973,6 +973,96 @@ void test_end_to_end_server_and_cross_region_bridge() {
         send_lbs_msg(f1_lbs, 0x01u, 0x6914u, 6u, {});
         const auto frule = recv_lbs_msg(f1_lbs);
         REQUIRE(frule.cmd == 0x6914u && frule.payload.size() == 18u);  // File 1 requires 2 + 16 = 18 bytes!
+
+        // 7. Regression check for retail PS2 550B (0x226) SNAP cmd 0x01 layout (ERR:840 & +0x128 init_profile[240]):
+        // Verify ticket at +0x24/+0x28 binds cleanly via cmd 0x29 AND init_profile[240] at +0x128..+0x217 is preserved
+        // byte-for-byte without corruption from sku_word (+0x20) or ticket (+0x28).
+        http_request(ports.http_port, "POST", "/reweb/register", "username=david&password=wrench");
+        UdpEndpoint retail_udp;
+        REQUIRE(retail_udp.open(0x7F000001u, 0));
+
+        std::vector<std::uint8_t> p2c(92u, 0u);
+        std::memcpy(p2c.data(), "david@cei-auth", 14u);
+        write_u32_be(p2c.data() + 0x20u, 0xF7E00001u);
+        write_u32_be(p2c.data() + 0x24u, (0x0000CAE0u & 0xFFFEu) | 0x0100u);
+        std::memset(p2c.data() + 0x28u, '-', 15u);
+        std::memcpy(p2c.data() + 0x28u, "david", 5u);
+
+        SnapService::WirePacket req2c{};
+        req2c.flags = 0x3000u;
+        req2c.cmd = 0x2Cu;
+        req2c.seq = 0u;
+        req2c.payload = std::move(p2c);
+        const SnapService::WirePacket arr2c[1] = {req2c};
+        REQUIRE(retail_udp.send_to(0x7F000001u, ports.snap_udp_port, SnapService::serialize_datagram(arr2c)));
+
+        const auto r2d = recv_snap_packets(retail_udp);
+        REQUIRE(r2d[0].cmd == 0x2Du && r2d[0].payload.size() == 0x140u);
+        std::vector<std::uint8_t> tplain = r2d[0].payload;
+        Blowfish("wrench").decrypt_ecb(tplain);
+        const std::uint32_t tlen = read_u32_be(tplain.data() + 0x34u);
+        const std::uint32_t david_uid = read_u32_be(tplain.data() + 0x38u);
+        REQUIRE(david_uid != 0u && tlen > 0u && tlen <= 256u);
+
+        std::array<std::uint8_t, 240> expected_profile{};
+        for (std::size_t i = 0; i < expected_profile.size(); ++i) {
+            expected_profile[i] = static_cast<std::uint8_t>((0x5Au + i * 7u) & 0xFFu);
+        }
+        write_u16_le(expected_profile.data() + 0xC8u, 4u);  // David (character_id = 4)
+        write_u16_le(expected_profile.data() + 0xCAu, 0u);  // main character (kind = 0)
+
+        // Exact 550-byte (0x226) SLUS_207.65 cmd 0x01 payload
+        std::vector<std::uint8_t> p550(550u, 0u);
+        write_u32_be(p550.data() + 0x00u, 0u);
+        write_u32_be(p550.data() + 0x04u, 240u);          // init_profile_len = 240
+        write_u32_be(p550.data() + 0x08u, 100u);          // vendor = 100
+        write_u16_be(p550.data() + 0x0Cu, 2000u);         // local_port = 2000
+        write_u16_be(p550.data() + 0x0Eu, 0u);            // subvendor
+        std::memset(p550.data() + 0x10u, '-', 15u);
+        std::memcpy(p550.data() + 0x10u, "david", 5u);    // handle_16
+        write_u32_be(p550.data() + 0x20u, 0x0000CAE0u);   // sku_word
+        write_u32_be(p550.data() + 0x24u, tlen);          // ticket_len
+        std::memcpy(p550.data() + 0x28u, tplain.data() + 0x3Cu, tlen);  // ticket[256]
+        std::memcpy(p550.data() + 0x128u, expected_profile.data(), 240u);  // init_profile[240] at +0x128..+0x217
+        write_u16_be(p550.data() + 0x218u, 2u);           // 14B TLV ("RM"=4, "CL"=34)
+        p550[0x21Au] = 'R';
+        p550[0x21Bu] = 'M';
+        write_u32_be(p550.data() + 0x21Cu, 4u);
+        p550[0x220u] = 'C';
+        p550[0x221u] = 'L';
+        write_u32_be(p550.data() + 0x222u, 34u);
+
+        SnapService::WirePacket req01{};
+        req01.flags = 0x3000u;
+        req01.cmd = 0x01u;
+        req01.seq = 0u;
+        req01.payload = std::move(p550);
+        const SnapService::WirePacket arr01[1] = {req01};
+        REQUIRE(retail_udp.send_to(0x7F000001u, ports.snap_udp_port, SnapService::serialize_datagram(arr01)));
+
+        const auto r29 = recv_snap_packets(retail_udp);
+        REQUIRE(r29[0].cmd == 0x29u && r29[0].payload.size() >= 12u);
+        const std::uint32_t david_sid = read_u32_be(r29[0].payload.data() + 8u);
+        REQUIRE(david_sid != 0u);
+
+        // Query cmd 0x43 (Load Profile) and verify all 240 bytes match expected_profile untouched!
+        std::vector<std::uint8_t> q43;
+        append_u32_be(q43, david_uid);
+        SnapService::WirePacket req43{};
+        req43.flags = 0x8000u | 0x4000u;
+        req43.cmd = 0x43u;
+        req43.session_id = david_sid;
+        req43.seq = 0u;
+        req43.ack = r29[0].seq;
+        req43.payload = std::move(q43);
+        const SnapService::WirePacket arr43[1] = {req43};
+        REQUIRE(retail_udp.send_to(0x7F000001u, ports.snap_udp_port, SnapService::serialize_datagram(arr43)));
+
+        const auto r43 = recv_snap_packets(retail_udp);
+        REQUIRE(r43[0].cmd == 0x43u && r43[0].payload.size() == 12u + 240u);
+        REQUIRE(read_u32_be(r43[0].payload.data()) == david_uid);
+        REQUIRE(read_u32_be(r43[0].payload.data() + 8u) == 240u);
+        REQUIRE(std::memcmp(r43[0].payload.data() + 12u, expected_profile.data(), 240u) == 0);
     }
 
     host.stop();

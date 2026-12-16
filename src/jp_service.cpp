@@ -113,7 +113,12 @@ std::vector<PlayerSessionView> JpTitleService::active_players() const {
         v.game = title_;
         v.region = ClientRegion::NtscJ;
         v.transport = TransportKind::JpTcp;
+        if (const AreaChannel* ch = world_.find_channel_by_plaza_area(
+                title_, std::max<std::uint16_t>(1u, c.plaza_id), std::max<std::uint16_t>(1u, c.area_id))) {
+            v.channel_oid = ch->channel_oid;
+        }
         v.room_oid = c.room_oid;
+        v.peer_ip = c.peer_ip;
         v.in_game = false;
         out.push_back(std::move(v));
     }
@@ -128,6 +133,7 @@ std::vector<PlayerSessionView> JpTitleService::active_players() const {
         v.region = ClientRegion::NtscJ;
         v.transport = TransportKind::JpTcp;
         v.room_oid = rc.room_oid;
+        v.peer_ip = rc.peer_ip;
         v.in_game = true;
         out.push_back(std::move(v));
     }
