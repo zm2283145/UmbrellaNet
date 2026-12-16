@@ -1,0 +1,131 @@
+# US & PAL Sega/Nokia SNAP & `app01` Wire Protocol (`SLUS_207.65`, `SLUS_209.84`, `SLES_533.19`)
+
+Instruction-verified specification disassembled from retail PS2 binaries (`main` ELF + unpacked `MWo3` `BIN/3.DAT` `netwk` and `BIN/5.DAT`/`6.DAT` `nethttp`).
+
+## 1. Key Disassembly Findings
+
+Static analysis of the MIPS R5900 code establishes three critical facts required for live PCSX2 interoperability:
+
+1. **`app01.reo.capcom.sf.yav4.com:10127` (`0x278F`) is a pre-lobby TCP configuration gate, not a UDP game relay.**
+   Opened via `SNAVETCP.IRX` `SOCK_STREAM` immediately after DNAS, `:10127` exchanges 8-byte big-endian frames with `"MINAMIOH"` stream-XOR blobs to check live patches, fetch `TOP_INFOR.HTM` and EULA pages, optionally override `regweb`/`snap01` endpoints, and download File 2's dynamic `PlazaTable` before SNAP starts.
+2. **`snap01` listens on UDP port `9090` (`0x2382`), not port `100`.**
+   The constant `100` (`0x64`) passed to `kkLogin` is the 32-bit SNAP Vendor/Operator ID. Inside `kkLogin` (`0x001E0DE4` in `SLUS_207.65` v1.01, `0x001E16F4` in v2.00, `0x00166C8C` in `SLUS_209.84`, `0x001DB8C4` in `SLES_533.19`), the destination port is `0x2382` (`9090`) over `SOCK_DGRAM`.
+3. **In-game `mcsls` runs directly over SNAP UDP (`cmd 0x0F`) on the existing room session.**
+   `CnInetMcsInitialize` hooks SNAP callbacks `0x12` (reliable `0xA000`) and `0x14` (unreliable `0x2000`) on the active `kkClient` socket and sends inner `mcsls` records (`[u16_le ((slot << 12) | len)][AQ_bytes]`) that are byte-for-byte identical to the inner `mcsls` queue of the Japanese releases.
+
+## 2. Regional & Disc Revision Matrix
+
+| Parameter | US File 1 v1.01 (`SLUS_207.65`) | US File 1 v2.00 (`SLUS_207.65`) | US File 2 (`SLUS_209.84`) | PAL File 2 (`SLES_533.19`) |
+|---|---|---|---|---|
+| SNAP SDK | `kkClient Ver 2.1 Build:Dec  3 2003 09:33:25` | Identical (`0` opcode diffs in `kkClient`/`app01`) | Identical | Identical |
+| Pre-lobby TCP gate | `app01.reo.capcom.sf.yav4.com:10127` | `app01.reo.capcom.sf.yav4.com:10127` | `app01.reo.capcom.sf.yav4.com:10127` | `app01.reo.capcom.sf.yav4.com:10127` |
+| `app01` app / ver | `"BIO-VOL1"` / `"1000"` (`game_no=1`) | `"BIO-V1-2"` / `"1000"` (`game_no=1`) | `"BIO-VOL2"` / `"1000"` (`game_no=4`) | `"BIO-VOL2"` / `"1000"` (`game_no=4`) |
+| Notice path | `"01/TOP_INFOR.HTM"` | `"01/TOP_INFOR.HTM"` | `"04/TOP_INFOR.HTM"` | `"06/%02d/TOP_INFOR.HTM"` (`00..04`) |
+| Mini-browser URL | `http://regweb.reo.capcom.sf.yav4.com/reweb/index.jsp` | Same | Same | Same |
+| SNAP auth host | `snap01.reo.capcom.sf.yav4.com` | `snap01.reo.capcom.sf.yav4.com` | `snap01.capcom.client.sf.yav4.com` | `snap01.capcom.client.sf.yav4.com` |
+| SNAP UDP port | `9090` (`0x2382`) | `9090` (`0x2382`) | `9090` (`0x2382`) | `9090` (`0x2382`) |
+| SNAP auth realm | `"%s@cei-auth"` | `"%s@cei-auth"` | `"%s@cei-auth"` | `"%s@cee-auth"` |
+| SNAP SKU / `app_id` | `0x0000CAE0` (`51936`) / `0xF7E00001` | `0x0000CAE0` (`51936`) / `0xF7E00001` | `0x0000CA19` (`51737`) | `0x0000CAF3` (`51955`) |
+| SNAP Vendor ID | `100` (`0x64`) | `100` (`0x64`) | `100` (`0x64`) | `100` (`0x64`) |
+
+## 3. `regweb` Account Mini-Browser (`TCP :80`)
+
+`http://regweb.reo.capcom.sf.yav4.com/reweb/index.jsp` is opened only when the user selects Account Registration or Edit Account in the UI; normal login goes straight to `:10127` then `:9090`.
+- Supports HTTP/1.0 `GET` and `POST` (`application/x-www-form-urlencoded`) and HTML 3.2 forms (`<FORM>`, `<INPUT TYPE="TEXT|PASSWORD|SUBMIT|HIDDEN">`, `<!--INPUT-ID-->`, `<!--INPUT-PWD-->`).
+- Navigating or redirecting (`<META HTTP-EQUIV="REFRESH" CONTENT="0;URL=lbs://exit?user-id=NAME&connection-id=PASS">`) to any `lbs://` URI copies `user-id` and `connection-id` into the client's SNAP credential buffer and closes the mini-browser cleanly.
+
+## 4. `app01.reo.capcom.sf.yav4.com:10127` Pre-Lobby TCP Gate
+
+### 8-Byte Frame Header & `"MINAMIOH"` Blob Encoding
+```text
+Offset  Size  Type     Field        Description
+0x00    2     u16_be   body_len     Payload byte length after this 8-byte header
+0x02    1     u8       pkt_type     0x01 = Request, 0x02 = Reply (echoes seq), 0x10 = Server Push
+0x03    1     u8       major        Command group (0x10, 0x60, 0x61, 0x62, 0x64, 0x65)
+0x04    1     u8       minor        Subcommand
+0x05    1     u8       seq          Sequence number (used in blob cipher/checksum)
+0x06    1     s8       status       0x00 = OK, 0xFF (-1) = Error
+0x07    1     u8       magic        Always 0xFF
+```
+
+Each encrypted string/data `blob` inside `body` has layout `[u16_be (N + 2)][u16_be csum15][u8 cipher[N]]`:
+- `K = "MINAMIOH"` (Base64 `"TUlOQU1JT0g="`), `salt16` = `u16` from `(0x10, 0x02)` (`0` prior to `(0x10, 0x02)`), `seq` = byte `0x05` of the containing packet.
+- `csum15 = (sum(plain[0..N-1]) + seq * 0x101) & 0x7FFF`.
+- `cipher[i] = plain[i] ^ K[i & 7] ^ ((salt16 + seq + i) & 0xFF)`.
+
+### Session State Machine (Server Speaks First!)
+1. **Handshake (both F1 & F2)**:
+   - Server -> Client: `(0x10, 0x01)` `pkt_type=0x01, seq=1, len=0` -> Client replies `pkt_type=0x02, seq=1, len=0`.
+   - Server -> Client: `(0x10, 0x02)` `pkt_type=0x01, seq=2, len=2` `[u16_be salt]` -> Client stores `salt` and replies `pkt_type=0x02, seq=2` with `[blob(serial)][u8 game_no][u8 1][blob("1000")][u8 dnas_id[4]]`.
+   - Server Push: `(0x60, 0x01)` `pkt_type=0x10, seq=3, len=1` `[0x00]` (`patch_needed = 0`).
+2. **File 1 (`game_no == 1`) Client Queries**:
+   - *(Optional before `0x60,0x01`)* Server Push `(0x61, 0x10)`: `[u16_be snap_port][blob(regweb_url)][blob(snap_host)]`.
+   - `(0x61, 0x01)` `[u32_be 0][blob("01/TOP_INFOR.HTM")]` -> Reply `[0x01][u32_be 0][blob(path)][u32_be size]` (or `[0x00]` if none), followed by `(0x61, 0x02)` chunk reads `[blob(path)][u32_be off][u16_be max]` -> `[blob(path)][u32_be off][blob(chunk)]` using `<BODY>...<END>` markup.
+   - `(0x64, 0x01)` (`0`B) -> Reply `[u16_be 0]` (use built-in EULA).
+   - `(0x62, 0x01)` `[blob("")]` -> Reply `[u8 0]`.
+   - `(0x10, 0x04)` (`0`B) -> Reply `(0x10, 0x04)` (`0`B), closing TCP and advancing client to `snap01:9090`.
+3. **File 2 (`game_no == 4`, US & PAL) Client Queries**:
+   - `(0x61, 0x10)` (`0`B) -> Reply `[u16_be snap_port_or_0][blob(regweb_or_empty)][blob(snap_host_or_empty)]`.
+   - `(0x62, 0x10)` (`0`B) -> Reply `68` zero bytes (`17 * u32_be` default tuning).
+   - `(0x61, 0x01)` / `(0x61, 0x02)` for `"04/TOP_INFOR.HTM"` (or `"06/%02d/TOP_INFOR.HTM"` on PAL).
+   - Mode-dependent EULA/extra checks `(0x64, 0x01)` -> `[u16_be 0]`, `(0x64, 0x03)` -> `[u16_be 0]`, `(0x61, 0x03)` -> `[u16_be 0]`, `(0x61, 0x05)` -> `[u16_be 0]`.
+   - Runtime timeouts `(0x62, 0x12)` -> `[u32_be 0]`, `(0x62, 0x11)` -> `[u32_be 0]`, `(0x62, 0x13)` -> `8 * u16_be` (`16`B).
+   - **Dynamic `PlazaTable` (`0x65, 0x01..0x10`)**:
+     - `(0x65, 0x01)` `[u32_be rev]` -> `[0x01][u32_be 0][u32_be 1]`.
+     - `(0x65, 0x03)` `[u16_be off][u16_be max]` -> `[u16_be total_cats][u16_be off][u8 count]` + `{blob cat_name, blob short_id, u8 rules[8], blob desc}`.
+     - `(0x65, 0x02)` `[u32_be rev][blob(cat_name)]` -> `[0x01][u32_be 0][u32_be 1]`.
+     - `(0x65, 0x04)` `[u16_be off][u16_be max][blob(cat_name)]` -> `[u16_be total][u16_be off][u8 count]` + `{blob snap_prefix, blob plaza_name, u8 rules[8], blob desc, u16_be flags, u16_be max_players, u32_be attr}`.
+     - `(0x65, 0x10)` `[u8 count][count * blob(snap_prefix)][blob(cat_name)]` -> `[u8 count][count * u16_be players][blob(cat_name)]`.
+   - `(0x10, 0x04)` (`0`B) -> Reply `(0x10, 0x04)` (`0`B) (do **not** send `(0x10, 0x06)`).
+
+## 5. `kkClient Ver 2.1` SNAP UDP Protocol (`:9090`)
+
+### Coalesced Datagram Framing & 16-Byte Header (Big-Endian)
+Every UDP datagram contains 1..56 SNAP packets followed by a mandatory 4-byte trailer **`BA 47 66 11`** (receiver validates `(be32(end - 4) & 0xFFFFFF00) == 0xBA476600`):
+```text
+Offset  Size  Type     Field          Description
+0x00    2     u16_be   flags_and_len  [15] RELIABLE (0x8000) | [14] ACK (0x4000) | [13] UNREL/NO_ACK (0x2000)
+                                      [12] CHAN_SCOPE (0x1000) | [11] MORE_PKTS (0x0800) | [10] CHAT_TYPED (0x0400)
+                                      [9:0] pkt_len (16 + payload_len, max 1023)
+0x02    1     u8       corr_id        Request/reply correlation ID (0 on final page of list replies)
+0x03    1     u8       cmd            SNAP opcode (0x00 = Pure ACK, 0x01..0x49)
+0x04    4     u32_be   session_id     0 pre-bind; session_id client->server; sender_user_id on peer pushes/relays
+0x08    4     u32_be   seq            0-based sequence (separate reliable vs unreliable counters!)
+0x0C    4     u32_be   ack            Acknowledged reliable seq when ACK (0x4000) is set
+```
+
+### Single-Port `:9090` Sequence Lifecycle
+`kkSetDestAddr(kk, ipv4, port)` resets `unrel_tx_seq`, `rel_tx_seq`, and `rel_rx_seq` to `0` whenever `ipv4 != 0` (`cmd 0x01` `kkSendAuthTicket`), and preserves sequence numbers when `ipv4 == 0` (`cmd 0x29` `SessionBind`). Auth, Lobby, and Room/Game traffic therefore run cleanly on a single UDP port (`9090`):
+1. **Client `cmd 0x2C` (`92`B, `flags=0x3000`)**: `auth_user[32]` (`"%s@cei-auth"` / `"%s@cee-auth"`), `u32_be app_id`, `u32_be sku_flags`, `handle[16]` (`'-'` padded), `zeros[36]`.
+2. **Server `cmd 0x2D` (`320`B, `flags=0x3000`)**: Blowfish-ECB encrypted (`BF_encrypt` over big-endian `u32` pairs) using key `password` (when skipping `cmd 0x40`) or `"SNAP-SWAN"` (after `0x40`/`0x41` SHA-1 challenge):
+   `username[40]`, `u32_be lobby_ipv4`, `u32_be lobby_port (9090)`, `u32_be auth_port (9090)`, `u32_be ticket_len`, `u32_be user_id`, `ticket[260]`. (Auth failure sends `cmd 0x2E` `[u16_be 9090][u16_be 0][u32_be err_code]`.)
+3. **Client `cmd 0x01` (`548`B, `flags=0x3000`)**: Sends `ticket`, `app_id`, `handle[16]`, `profile[240]`. Server resets client's reliable TX/RX sequences to `0`.
+4. **Server `cmd 0x29` (`12`B, `flags=0xB000`, `seq=0`)**: `[u32_be 9090][u32_be 1][u32_be session_id]`.
+
+### Command Reply Routing (`cmd 0x28` vs Direct Opcodes)
+`kkClient` separates command replies into two dispatch tables:
+- **Via `cmd 0x28` (`AsyncReply`: `[u32_be subcmd][...]` / `cmd 0x27` `AsyncError`: `[u32_be subcmd][u32_be err]`)**:
+  - `0x02` Logout (`[1, 0]`),
+  - `0x04` Create Room (`44`B req -> `12`B reply `[0x04, new_room_oid, max_members]`),
+  - `0x05` Destroy Room (`[0x05, room_oid]`),
+  - `0x06` Join Channel (`flags=0xB000` -> `20`B `[0x06, chan_oid, cur, max, flags]`) vs Join Room (`flags=0xA000` -> `20`B `[0x06, room_oid, cur, max, room_stat]`),
+  - `0x07` Leave Channel (`0xB000`) / Room (`0xA000`) (`8`B `[0x07, oid]`),
+  - `0x08` Set Room Attr (`[0x08, room_oid, fourcc, val_be]`),
+  - `0x0C` Save Profile (`240`B req -> `8`B `[0x0C, 0]`),
+  - `0x0D` Start/End Game Session (`4`B `[param]` -> `8`B `[0x0D, 0]`).
+- **Sent Directly with `hdr.cmd == req.cmd` (`corr_id = 0` on final page)**:
+  - `0x09` Get Attr (`12`B `[oid, fourcc, val_be]`, preserving `0xA000` vs `0xB000`),
+  - `0x0A` Member List (`12 + count * 264`B: `[oid, total, count]` + `{handle[16], user_id, 0xF0, profile[240]}`),
+  - `0x0B` List Rooms (`12 + count * 36`B: `[chan_oid, total, count]` + `{name[16], cur, flags, stat, max, room_oid}`),
+  - `0x14` RTT Ping Echo (`flags=0x2000`, echoes `corr_id` and `64`B payload),
+  - `0x25` Find User (`32`B: `{handle[16], status, user_id, chan_oid, room_oid}`),
+  - `0x43` Load Profile (`252`B: `[user_id, 0, 0xF0, profile[240]]`),
+  - `0x48` / `0x49` Search Channels / Rooms (`12 + count * 36`B; matches `"obmft"`, `"obms01".."obms05"`, `"obmf01".."obmf20"` in F1 and `Plaza.snap_prefix + "01".."10"` in F2).
+
+### Room Pushes, Waiting Room Unicast (`cmd 0x10`) & `mcsls` (`cmd 0x0F`)
+- **Peer Join / Leave / Attr Push**: `cmd 0x06` (`264`B, `hdr.session_id = peer_id`), `cmd 0x07` (`[u32_be left_user_id]`), `cmd 0x08` (`[room_oid, fourcc, val_be]`).
+- **`"STAT"` Bitpack**: `((scenario & 0xFF) | ((max_code & 3) << 8) | ((diff & 3) << 10) | ((ff & 3) << 12) | ((comm & 1) << 14) | (has_pw ? 0x8000 : 0)) << 1`; bit `0x40000000` marks the room in-game.
+- **`cmd 0x10` Waiting-Room Unicast**: Client sends `[u32_be target_user_id][waiting_room_msg...]`. Server relays to `target_user_id` with `flags = 0xA000`, **`hdr.session_id = sender_user_id`**, preserving the 4-byte `+0x00` prefix and body (`subop 0x00..0x10` handles slot assignment, character sync, countdown, and launch).
+- **`cmd 0x0F` Broadcast**:
+  - `flags = 0xB400` (channel chat) / `0xA400` (room chat): `84`B chat frame forwarded to channel/room peers.
+  - `flags = 0xA000` (reliable `mcsls`) / `0x2000` (unreliable `mcsls`): raw `[u16_le ((slot << 12) | len)][AQ_bytes]` forwarded to all other room peers (and bridged across to JP TCP peers when cross-region rooms are active).

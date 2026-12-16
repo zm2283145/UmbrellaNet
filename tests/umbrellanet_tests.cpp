@@ -1,0 +1,944 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "umbrellanet/crypto.hpp"
+#include "umbrellanet/net_io.hpp"
+#include "umbrellanet/openmedius_adapter.hpp"
+#include "umbrellanet/server.hpp"
+#include "umbrellanet/snap_service.hpp"
+
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace umbrellanet;
+
+#define REQUIRE(cond)                                                                                       \
+    do {                                                                                                    \
+        if (!(cond)) {                                                                                      \
+            throw std::runtime_error(std::string("Test assertion failed at line ") + std::to_string(__LINE__) + \
+                                     ": " #cond);                                                           \
+        }                                                                                                   \
+    } while (false)
+
+class BlockingTcpClient {
+public:
+    BlockingTcpClient(std::string_view ip, std::uint16_t port) {
+        ensure_socket_runtime();
+        sock_ = static_cast<std::intptr_t>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        REQUIRE(sock_ != -1);
+
+#ifdef _WIN32
+        DWORD tv = 3000;
+        ::setsockopt(static_cast<SOCKET>(sock_), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+        timeval tv{3, 0};
+        ::setsockopt(static_cast<int>(sock_), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(*parse_ipv4(ip));
+        addr.sin_port = htons(port);
+#ifdef _WIN32
+        REQUIRE(::connect(static_cast<SOCKET>(sock_), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+#else
+        REQUIRE(::connect(static_cast<int>(sock_), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+#endif
+    }
+
+    ~BlockingTcpClient() { close(); }
+
+    void close() {
+        if (sock_ != -1) {
+#ifdef _WIN32
+            ::closesocket(static_cast<SOCKET>(sock_));
+#else
+            ::close(static_cast<int>(sock_));
+#endif
+            sock_ = -1;
+        }
+    }
+
+    void send_all(std::span<const std::uint8_t> data) {
+        std::size_t off = 0;
+        while (off < data.size()) {
+#ifdef _WIN32
+            const int n = ::send(static_cast<SOCKET>(sock_),
+                                 reinterpret_cast<const char*>(data.data() + off),
+                                 static_cast<int>(data.size() - off),
+                                 0);
+#else
+            const ssize_t n = ::send(static_cast<int>(sock_), data.data() + off, data.size() - off, 0);
+#endif
+            REQUIRE(n > 0);
+            off += static_cast<std::size_t>(n);
+        }
+    }
+
+    std::vector<std::uint8_t> recv_exact(std::size_t count) {
+        std::vector<std::uint8_t> out(count);
+        std::size_t off = 0;
+        while (off < count) {
+#ifdef _WIN32
+            const int n = ::recv(static_cast<SOCKET>(sock_),
+                                 reinterpret_cast<char*>(out.data() + off),
+                                 static_cast<int>(count - off),
+                                 0);
+#else
+            const ssize_t n = ::recv(static_cast<int>(sock_), out.data() + off, count - off, 0);
+#endif
+            REQUIRE(n > 0);
+            off += static_cast<std::size_t>(n);
+        }
+        return out;
+    }
+
+    std::string recv_until_eof() {
+        std::string out;
+        char buf[2048];
+        for (;;) {
+#ifdef _WIN32
+            const int n = ::recv(static_cast<SOCKET>(sock_), buf, sizeof(buf), 0);
+#else
+            const ssize_t n = ::recv(static_cast<int>(sock_), buf, sizeof(buf), 0);
+#endif
+            if (n <= 0) break;
+            out.append(buf, static_cast<std::size_t>(n));
+        }
+        return out;
+    }
+
+private:
+    std::intptr_t sock_ = -1;
+};
+
+std::string http_request(std::uint16_t port, std::string_view method, std::string_view path, std::string_view body = "") {
+    BlockingTcpClient cli("127.0.0.1", port);
+    std::string req = std::string(method) + " " + std::string(path) + " HTTP/1.0\r\nHost: 127.0.0.1\r\n";
+    if (!body.empty()) {
+        req += "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    req += "\r\n" + std::string(body);
+    cli.send_all(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
+    return cli.recv_until_eof();
+}
+
+std::vector<SnapService::WirePacket> recv_snap_packets(UdpEndpoint& ep, int timeout_ms = 2000) {
+    const std::uint64_t deadline = steady_millis() + static_cast<std::uint64_t>(timeout_ms);
+    while (steady_millis() < deadline) {
+        if (auto dg = ep.receive()) {
+            auto pkts = SnapService::parse_datagram(dg->data);
+            REQUIRE(pkts.has_value());
+            // Filter out pure ACKs (cmd == 0) unless caller has nothing else; keep non-ACK packets
+            std::vector<SnapService::WirePacket> non_ack;
+            for (auto& p : *pkts) {
+                if (p.cmd != 0x00u) non_ack.push_back(std::move(p));
+            }
+            if (!non_ack.empty()) return non_ack;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    throw std::runtime_error("Timed out waiting for SNAP UDP reply");
+}
+
+void test_crypto_and_codecs() {
+    // 1. Standard Schneier Blowfish test vector: key = 8 zero bytes, plain = 8 zero bytes -> 0x4EF99745, 0x6198DD78
+    const std::uint8_t zero_key[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    Blowfish bf0(zero_key);
+    std::uint32_t xl = 0, xr = 0;
+    bf0.encrypt_block(xl, xr);
+    REQUIRE(xl == 0x4EF99745u);
+    REQUIRE(xr == 0x6198DD78u);
+    bf0.decrypt_block(xl, xr);
+    REQUIRE(xl == 0u && xr == 0u);
+
+    // 2. FIPS 180-4 SHA-1("abc")
+    const auto sha = sha1_digest(std::string_view("abc"));
+    static constexpr std::uint8_t kExpectedSha1[20] = {
+        0xA9, 0x99, 0x3E, 0x36, 0x47, 0x06, 0x81, 0x6A, 0xBA, 0x3E,
+        0x25, 0x71, 0x78, 0x50, 0xC2, 0x6C, 0x9C, 0xD0, 0xD8, 0x9D,
+    };
+    REQUIRE(std::memcmp(sha.data(), kExpectedSha1, 20) == 0);
+
+    // 3. app01 "MINAMIOH" blob round-trip + tamper detection
+    std::vector<std::uint8_t> m_wire;
+    append_minamioh_str(m_wire, "04/TOP_INFOR.HTM", 0x4B01u, 7u);
+    std::size_t off = 0;
+    const auto m_dec = decode_minamioh_str(m_wire, off, 0x4B01u, 7u);
+    REQUIRE(m_dec.has_value() && *m_dec == "04/TOP_INFOR.HTM" && off == m_wire.size());
+    m_wire[4] ^= 0x01u;
+    off = 0;
+    REQUIRE(!decode_minamioh_str(m_wire, off, 0x4B01u, 7u).has_value());
+
+    // 4. JP "LOCKROCK" string round-trip + mmbbc session ID codec
+    const std::string text = "WEST TOWN";
+    const auto enc = encode_jp_enc_bytes(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()), 0x2837u, 0x01F5u);
+    off = 0;
+    const auto dec = decode_jp_enc_str(enc, off, 0x2837u, 0x01F5u);
+    REQUIRE(dec.has_value() && *dec == text);
+
+    const std::string enc10 = mmbbc_encode("98761234", 65500u);
+    REQUIRE(enc10.size() == 10u);
+    const auto dec8 = mmbbc_decode(enc10, 65500u);
+    REQUIRE(dec8.has_value() && *dec8 == "98761234");
+}
+
+void test_app01_f1_and_f2_walkthrough(std::uint16_t app01_port) {
+    // --- US File 1 (SLUS-20765): Hello -> Salt -> 0x60,0x01 push -> 01/TOP_INFOR.HTM -> EULA -> Close ---
+    {
+        BlockingTcpClient cli("127.0.0.1", app01_port);
+        // 1. Server pushes (0x10, 0x01)
+        const auto h1 = cli.recv_exact(8);
+        REQUIRE(read_u16_be(h1.data()) == 0u && h1[2] == 0x01u && h1[3] == 0x10u && h1[4] == 0x01u);
+        const std::uint8_t ack1[8] = {0, 0, 0x02, 0x10, 0x01, h1[5], 0, 0xFF};
+        cli.send_all(ack1);
+
+        // 2. Server sends (0x10, 0x02) [u16_be salt]
+        const auto h2 = cli.recv_exact(8);
+        REQUIRE(read_u16_be(h2.data()) == 2u && h2[3] == 0x10u && h2[4] == 0x02u);
+        const auto b2 = cli.recv_exact(2);
+        const std::uint16_t salt = read_u16_be(b2.data());
+
+        std::vector<std::uint8_t> salt_ans;
+        append_minamioh_str(salt_ans, "MC001", salt, h2[5]);
+        salt_ans.push_back(0x01u);  // game_no = 1 (File 1)
+        salt_ans.push_back(0x01u);
+        append_minamioh_str(salt_ans, "1000", salt, h2[5]);
+        salt_ans.insert(salt_ans.end(), {1, 2, 3, 4});
+        std::vector<std::uint8_t> pkt2 = {0, 0, 0x02, 0x10, 0x02, h2[5], 0, 0xFF};
+        write_u16_be(pkt2.data(), static_cast<std::uint16_t>(salt_ans.size()));
+        pkt2.insert(pkt2.end(), salt_ans.begin(), salt_ans.end());
+        cli.send_all(pkt2);
+
+        // 3. Receive optional (0x61, 0x10) push (since test uses ephemeral snap port != 9090) and (0x60, 0x01) [0x00]
+        for (;;) {
+            const auto ph = cli.recv_exact(8);
+            const std::uint16_t plen = read_u16_be(ph.data());
+            const auto pb = plen ? cli.recv_exact(plen) : std::vector<std::uint8_t>{};
+            if (ph[3] == 0x60u && ph[4] == 0x01u) {
+                REQUIRE(pb.size() == 1u && pb[0] == 0x00u);
+                break;
+            }
+        }
+
+        // 4. Query (0x61, 0x01) "01/TOP_INFOR.HTM"
+        std::vector<std::uint8_t> q_inf_b;
+        append_u32_be(q_inf_b, 0u);
+        append_minamioh_str(q_inf_b, "01/TOP_INFOR.HTM", salt, 10u);
+        std::vector<std::uint8_t> q_inf = {0, 0, 0x01, 0x61, 0x01, 10u, 0, 0xFF};
+        write_u16_be(q_inf.data(), static_cast<std::uint16_t>(q_inf_b.size()));
+        q_inf.insert(q_inf.end(), q_inf_b.begin(), q_inf_b.end());
+        cli.send_all(q_inf);
+
+        const auto ih = cli.recv_exact(8);
+        const auto ib = cli.recv_exact(read_u16_be(ih.data()));
+        REQUIRE(ib[0] == 0x01u);  // exists = 1
+
+        // 5. Graceful close (0x10, 0x04)
+        const std::uint8_t close_req[8] = {0, 0, 0x01, 0x10, 0x04, 11u, 0, 0xFF};
+        cli.send_all(close_req);
+        const auto ch = cli.recv_exact(8);
+        REQUIRE(ch[2] == 0x02u && ch[3] == 0x10u && ch[4] == 0x04u);
+    }
+
+    // --- US File 2 (SLUS-20984): Dynamic PlazaTable (0x65, 0x01..0x10) ---
+    {
+        BlockingTcpClient cli("127.0.0.1", app01_port);
+        const auto h1 = cli.recv_exact(8);
+        const std::uint8_t ack1[8] = {0, 0, 0x02, 0x10, 0x01, h1[5], 0, 0xFF};
+        cli.send_all(ack1);
+
+        const auto h2 = cli.recv_exact(8);
+        const auto b2 = cli.recv_exact(2);
+        const std::uint16_t salt = read_u16_be(b2.data());
+
+        std::vector<std::uint8_t> salt_ans;
+        append_minamioh_str(salt_ans, "MC002", salt, h2[5]);
+        salt_ans.push_back(0x04u);  // game_no = 4 (File 2)
+        salt_ans.push_back(0x01u);
+        append_minamioh_str(salt_ans, "1000", salt, h2[5]);
+        salt_ans.insert(salt_ans.end(), {5, 6, 7, 8});
+        std::vector<std::uint8_t> pkt2 = {0, 0, 0x02, 0x10, 0x02, h2[5], 0, 0xFF};
+        write_u16_be(pkt2.data(), static_cast<std::uint16_t>(salt_ans.size()));
+        pkt2.insert(pkt2.end(), salt_ans.begin(), salt_ans.end());
+        cli.send_all(pkt2);
+
+        // Receive (0x60, 0x01) push
+        const auto p60 = cli.recv_exact(8);
+        const auto pb60 = cli.recv_exact(read_u16_be(p60.data()));
+        REQUIRE(p60[3] == 0x60u && pb60[0] == 0x00u);
+
+        // Fetch Categories (0x65, 0x03)
+        const std::uint8_t req_cats[12] = {0, 4, 0x01, 0x65, 0x03, 20u, 0, 0xFF, 0, 0, 0, 8};
+        cli.send_all(req_cats);
+        const auto chdr = cli.recv_exact(8);
+        const auto cbody = cli.recv_exact(read_u16_be(chdr.data()));
+        const std::uint16_t total_cats = read_u16_be(cbody.data());
+        REQUIRE(total_cats == 4u && cbody[4] == 4u);
+        std::size_t off = 5u;
+        const auto first_cat = decode_minamioh_str(cbody, off, salt, chdr[5]);
+        REQUIRE(first_cat.has_value() && *first_cat == "Standard Mode");
+
+        // Fetch Plazas in "Cross-Region" category (0x65, 0x04)
+        std::vector<std::uint8_t> req_pl_b = {0, 0, 0, 8};
+        append_minamioh_str(req_pl_b, "Cross-Region", salt, 21u);
+        std::vector<std::uint8_t> req_pl = {0, 0, 0x01, 0x65, 0x04, 21u, 0, 0xFF};
+        write_u16_be(req_pl.data(), static_cast<std::uint16_t>(req_pl_b.size()));
+        req_pl.insert(req_pl.end(), req_pl_b.begin(), req_pl_b.end());
+        cli.send_all(req_pl);
+
+        const auto phdr = cli.recv_exact(8);
+        const auto pbody = cli.recv_exact(read_u16_be(phdr.data()));
+        REQUIRE(read_u16_be(pbody.data()) == 1u && pbody[4] == 1u);
+        std::size_t poff = 5u;
+        const auto prefix = decode_minamioh_str(pbody, poff, salt, phdr[5]);
+        const auto pname = decode_minamioh_str(pbody, poff, salt, phdr[5]);
+        REQUIRE(prefix.has_value() && *prefix == "ob2p10");
+        REQUIRE(pname.has_value() && *pname == "UMBRELLA LAB");
+
+        const std::uint8_t close_req[8] = {0, 0, 0x01, 0x10, 0x04, 22u, 0, 0xFF};
+        cli.send_all(close_req);
+        (void)cli.recv_exact(8);
+    }
+}
+
+struct SnapClientHelper {
+    UdpEndpoint udp;
+    std::uint32_t srv_ip = 0x7F000001u;
+    std::uint16_t srv_port = 0;
+    std::uint32_t session_id = 0;
+    std::uint32_t user_id = 0;
+    std::uint32_t rel_seq = 0;
+    std::uint32_t unrel_seq = 0;
+    std::uint8_t corr = 1;
+
+    void open(std::uint16_t snap_port) {
+        srv_port = snap_port;
+        REQUIRE(udp.open(0x7F000001u, 0));
+    }
+
+    void login(std::string_view auth_user, std::string_view password, std::uint32_t sku_id) {
+        // Stage 1: cmd 0x2C (92B)
+        std::vector<std::uint8_t> p2c(92u, 0u);
+        std::memcpy(p2c.data(), auth_user.data(), std::min<std::size_t>(31u, auth_user.size()));
+        write_u32_be(p2c.data() + 0x20u, 0xF7E00001u);
+        write_u32_be(p2c.data() + 0x24u, (sku_id & 0xFFFEu) | 0x0100u);
+        const std::size_t at = auth_user.find('@');
+        const std::string handle(auth_user.substr(0, at));
+        std::memset(p2c.data() + 0x28u, '-', 15u);
+        std::memcpy(p2c.data() + 0x28u, handle.data(), std::min<std::size_t>(15u, handle.size()));
+
+        SnapService::WirePacket req{};
+        req.flags = 0x3000u;
+        req.cmd = 0x2Cu;
+        req.seq = unrel_seq++;
+        req.payload = std::move(p2c);
+        const SnapService::WirePacket arr1[1] = {req};
+        REQUIRE(udp.send_to(srv_ip, srv_port, SnapService::serialize_datagram(arr1)));
+
+        auto r1 = recv_snap_packets(udp);
+        std::string stage3_key(password);
+
+        // Stage 2 (if server issued cmd 0x40 SNAP-SWAN challenge)
+        if (r1[0].cmd == 0x40u) {
+            std::vector<std::uint8_t> chal = r1[0].payload;
+            Blowfish bf_swan("SNAP-SWAN");
+            bf_swan.decrypt_ecb(chal);
+            const std::uint32_t nlen = read_u32_be(chal.data() + 4u);
+            const std::uint32_t clen = read_u32_be(chal.data() + 0x90u);
+            std::vector<std::uint8_t> enc_c(chal.begin() + 0x94, chal.begin() + 0x94 + clen);
+            if (!password.empty()) {
+                std::vector<std::uint8_t> sha_in(password.begin(), password.end());
+                sha_in.insert(sha_in.end(), chal.begin() + 8, chal.begin() + 8 + nlen);
+                Blowfish bf_pw(sha1_digest(sha_in));
+                bf_pw.decrypt_ecb(enc_c);
+            }
+            std::vector<std::uint8_t> ans41(0x88u, 0u);
+            write_u32_be(ans41.data(), clen);
+            std::memcpy(ans41.data() + 4u, enc_c.data(), clen);
+            bf_swan.encrypt_ecb(ans41);
+
+            SnapService::WirePacket p41{};
+            p41.flags = 0xB000u;
+            p41.cmd = 0x41u;
+            p41.seq = rel_seq++;
+            p41.payload = std::move(ans41);
+            const SnapService::WirePacket a41[1] = {p41};
+            REQUIRE(udp.send_to(srv_ip, srv_port, SnapService::serialize_datagram(a41)));
+
+            stage3_key = "SNAP-SWAN";
+            r1 = recv_snap_packets(udp);
+        }
+
+        // Stage 3: cmd 0x2D (320B Blowfish-ECB ticket)
+        REQUIRE(r1[0].cmd == 0x2Du && r1[0].payload.size() == 0x140u);
+        std::vector<std::uint8_t> ticket_plain = r1[0].payload;
+        Blowfish(stage3_key).decrypt_ecb(ticket_plain);
+        REQUIRE(std::strncmp(reinterpret_cast<const char*>(ticket_plain.data()), auth_user.data(), auth_user.size()) == 0);
+        const std::uint32_t tlen = read_u32_be(ticket_plain.data() + 0x34u);
+        user_id = read_u32_be(ticket_plain.data() + 0x38u);
+        REQUIRE(user_id != 0 && tlen <= 260u);
+
+        // Stage 4: cmd 0x01 (548B = 0x224, resets seq counters per kkSendAuthTicket!)
+        rel_seq = 0;
+        unrel_seq = 0;
+        std::vector<std::uint8_t> p01(0x224u, 0u);
+        write_u32_be(p01.data(), tlen);
+        std::memcpy(p01.data() + 4u, ticket_plain.data() + 0x3Cu, tlen);
+        write_u32_be(p01.data() + 0x108u, 0xF7E00001u);
+        write_u32_be(p01.data() + 0x10Cu, 0xF0u);
+        std::memcpy(p01.data() + 0x110u, handle.data(), std::min<std::size_t>(15u, handle.size()));
+
+        SnapService::WirePacket c01{};
+        c01.flags = 0x3000u;
+        c01.cmd = 0x01u;
+        c01.seq = unrel_seq++;
+        c01.payload = std::move(p01);
+        const SnapService::WirePacket a01[1] = {c01};
+        REQUIRE(udp.send_to(srv_ip, srv_port, SnapService::serialize_datagram(a01)));
+
+        // Stage 5: cmd 0x29 SessionBind
+        const auto r29 = recv_snap_packets(udp);
+        REQUIRE(r29[0].cmd == 0x29u && r29[0].payload.size() >= 12u);
+        session_id = read_u32_be(r29[0].payload.data() + 8u);
+        REQUIRE(session_id != 0);
+    }
+
+    SnapService::WirePacket call_reliable(std::uint16_t base_flags,
+                                          std::uint8_t cmd,
+                                          std::span<const std::uint8_t> body) {
+        SnapService::WirePacket p{};
+        p.flags = static_cast<std::uint16_t>(base_flags | 0x8000u);
+        p.corr_id = corr++;
+        p.cmd = cmd;
+        p.session_id = session_id;
+        p.seq = rel_seq++;
+        p.payload.assign(body.begin(), body.end());
+        const SnapService::WirePacket arr[1] = {p};
+        REQUIRE(udp.send_to(srv_ip, srv_port, SnapService::serialize_datagram(arr)));
+        auto resp = recv_snap_packets(udp);
+        return resp[0];
+    }
+};
+
+struct LbsMsg {
+    std::uint8_t who = 0;
+    std::uint8_t qsw = 0;
+    std::uint16_t cmd = 0;
+    std::uint16_t pkt_id = 0;
+    std::uint8_t err = 0;
+    std::vector<std::uint8_t> payload;
+};
+
+LbsMsg recv_lbs_msg(BlockingTcpClient& cli) {
+    const auto hdr = cli.recv_exact(12);
+    LbsMsg m;
+    m.who = hdr[0];
+    m.qsw = hdr[1];
+    m.cmd = read_u16_be(hdr.data() + 2u);
+    const std::uint16_t len = read_u16_be(hdr.data() + 4u);
+    m.pkt_id = read_u16_be(hdr.data() + 6u);
+    m.err = hdr[8];
+    if (len > 0) m.payload = cli.recv_exact(len);
+    return m;
+}
+
+void send_lbs_msg(BlockingTcpClient& cli,
+                  std::uint8_t qsw,
+                  std::uint16_t cmd,
+                  std::uint16_t pkt_id,
+                  std::span<const std::uint8_t> payload) {
+    std::vector<std::uint8_t> frame;
+    frame.reserve(12u + payload.size());
+    frame.push_back(0x81u);
+    frame.push_back(qsw);
+    append_u16_be(frame, cmd);
+    append_u16_be(frame, static_cast<std::uint16_t>(payload.size()));
+    append_u16_be(frame, pkt_id);
+    frame.push_back(0x00u);
+    frame.insert(frame.end(), {0xFFu, 0xFFu, 0xFFu});
+    frame.insert(frame.end(), payload.begin(), payload.end());
+    cli.send_all(frame);
+}
+
+void test_end_to_end_server_and_cross_region_bridge() {
+    ServerOptions opts;
+    opts.bind_ip = "127.0.0.1";
+    opts.public_ip = "127.0.0.1";
+    opts.http_port = 0;
+    opts.app01_tcp_port = 0;
+    opts.snap_udp_port = 0;
+    opts.f1_lbs_tcp_port = 0;
+    opts.f1_gs_tcp_port = 0;
+    opts.f2_lbs_tcp_port = 0;
+    opts.f2_gs_tcp_port = 0;
+    opts.dns_udp_port = 0;  // Tested separately via ephemeral bind below
+
+    openmedius::EmbeddedHost host(opts);
+    const std::vector<openmedius::ModuleConfigMirror> mods = {
+        openmedius::make_reobf1_module(),
+        openmedius::make_reobf2_module(),
+    };
+    REQUIRE(mods[0].id == "reobf1" && mods[0].app_ids.size() == 2u && mods[0].app_ids[0] == 51936);
+    REQUIRE(mods[1].id == "reobf2" && mods[1].app_ids.size() == 3u && mods[1].app_ids[0] == 51737);
+    host.sync_from_modules(mods);
+
+    std::string err;
+    REQUIRE(host.start_background(&err));
+    const BoundPorts ports = host.bound_ports();
+    REQUIRE(ports.http_port != 0 && ports.app01_tcp_port != 0 && ports.snap_udp_port != 0);
+    REQUIRE(ports.f1_lbs_tcp_port != 0 && ports.f2_lbs_tcp_port != 0 && ports.f2_gs_tcp_port != 0);
+
+    // 1. Test DNS responder directly over ephemeral UDP socket
+    {
+        DnsServer dns;
+        struct AdapterDnsShim {
+            DnsServer& inner;
+            void add(const std::string& name, std::uint32_t ip) { inner.add_host(name, ip); }
+        } shim{dns};
+        openmedius::register_dns_hosts(shim, 0xC0A80132u);  // 192.168.1.50
+        REQUIRE(dns.start(0x7F000001u, 0, &err));
+        UdpEndpoint client_udp;
+        REQUIRE(client_udp.open(0x7F000001u, 0));
+        for (const char* h : openmedius::kRequiredDnsHostnames) {
+            const auto q = build_dns_a_query(0x1234u, h);
+            REQUIRE(client_udp.send_to(0x7F000001u, dns.port(), q));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            dns.poll();
+            std::optional<UdpEndpoint::Datagram> dg;
+            for (int i = 0; i < 50 && !dg; ++i) {
+                dg = client_udp.receive();
+                if (!dg) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            REQUIRE(dg.has_value());
+            int rcode = -1;
+            const auto ip = parse_dns_first_a(dg->data, &rcode);
+            REQUIRE(rcode == 0 && ip.has_value() && *ip == 0xC0A80132u);
+        }
+        // Unowned domain -> REFUSED (rcode = 5)
+        const auto bad_reply = dns.handle_query_packet(build_dns_a_query(0x2222u, "example.com"));
+        int bad_rcode = -1;
+        REQUIRE(!parse_dns_first_a(bad_reply, &bad_rcode).has_value() && bad_rcode == 5);
+        dns.stop();
+    }
+
+    // 2. Test US/PAL app01:10127 pre-lobby walkthrough for both File 1 & File 2
+    test_app01_f1_and_f2_walkthrough(ports.app01_tcp_port);
+
+    // 3. Test US regweb mini-browser registration + direct Blowfish SNAP login + PAL auto-register login
+    {
+        const std::string reg_resp =
+            http_request(ports.http_port, "POST", "/reweb/register", "username=kevin&password=rpd1998");
+        REQUIRE(reg_resp.find("<!--COMP-SIGNUP-->") != std::string::npos);
+        REQUIRE(reg_resp.find("lbs://exit?user-id=kevin&connection-id=rpd1998") != std::string::npos);
+    }
+
+    SnapClientHelper us_host;
+    us_host.open(ports.snap_udp_port);
+    us_host.login("kevin@cei-auth", "rpd1998", 0x0000CA19u);  // US File 2
+
+    SnapClientHelper pal_peer;
+    pal_peer.open(ports.snap_udp_port);
+    pal_peer.login("alyssa@cee-auth", "anypass", 0x0000CAF3u);  // PAL File 2 (first-time auto-register via 0x40/0x41!)
+
+    // Search File 2 Plaza 10 ("ob2p1001".."ob2p1010") via SNAP cmd 0x48
+    std::uint32_t target_chan_oid = 0;
+    {
+        std::vector<std::uint8_t> q48 = {0, 0, 0, 16, 2, 0, 0, 0};
+        // Criterion 1: "NAME" >= "ob2p1001" (op = 0x44)
+        q48.insert(q48.end(), {'N', 'A', 'M', 'E', 0x44u});
+        q48.resize(q48.size() + 16u, 0u);
+        std::memcpy(q48.data() + q48.size() - 16u, "ob2p1001", 8u);
+        // Criterion 2: "NAME" <= "ob2p1010" (op = 0x46)
+        q48.insert(q48.end(), {'N', 'A', 'M', 'E', 0x46u});
+        q48.resize(q48.size() + 16u, 0u);
+        std::memcpy(q48.data() + q48.size() - 16u, "ob2p1010", 8u);
+
+        const auto r48 = us_host.call_reliable(0x1000u, 0x48u, q48);
+        REQUIRE(r48.cmd == 0x48u);
+        const std::uint32_t cnt = read_u32_be(r48.payload.data() + 8u);
+        REQUIRE(cnt == 10u);
+        target_chan_oid = read_u32_be(r48.payload.data() + 12u + 0x20u);  // Area 1 ("ob2p1001") OID
+        REQUIRE(target_chan_oid != 0);
+    }
+
+    // Both SNAP clients join channel target_chan_oid (cmd 0x06, flags=0xB000)
+    {
+        std::vector<std::uint8_t> jch(20u, 0u);
+        write_u32_be(jch.data(), target_chan_oid);
+        const auto rj1 = us_host.call_reliable(0x1000u, 0x06u, jch);
+        REQUIRE(rj1.cmd == 0x28u && read_u32_be(rj1.payload.data()) == 0x06u);
+        const auto rj2 = pal_peer.call_reliable(0x1000u, 0x06u, jch);
+        REQUIRE(rj2.cmd == 0x28u && read_u32_be(rj2.payload.data()) == 0x06u);
+    }
+
+    // US host creates room in Plaza 10, Area 1 (cmd 0x04, 44B)
+    std::uint32_t room_oid = 0;
+    {
+        std::vector<std::uint8_t> cr(44u, 0u);
+        std::memcpy(cr.data(), "RACCOON RPD", 11u);
+        write_u32_be(cr.data() + 0x10u, 4u);
+        write_u32_be(cr.data() + 0x24u, 1u);
+        write_u32_be(cr.data() + 0x28u, (2u << 1));  // Scenario 2
+        const auto r04 = us_host.call_reliable(0x1000u, 0x04u, cr);
+        REQUIRE(r04.cmd == 0x28u && read_u32_be(r04.payload.data()) == 0x04u);
+        room_oid = read_u32_be(r04.payload.data() + 4u);
+        REQUIRE(room_oid >= 5000u);
+    }
+
+    // PAL peer joins room_oid (cmd 0x06, flags=0xA000) -> US host receives 264B PeerJoined push!
+    {
+        std::vector<std::uint8_t> jrm(24u, 0u);
+        write_u32_be(jrm.data(), room_oid);
+        write_u32_be(jrm.data() + 4u, 1u);
+        const auto rj = pal_peer.call_reliable(0u, 0x06u, jrm);
+        REQUIRE(rj.cmd == 0x28u && read_u32_be(rj.payload.data() + 4u) == room_oid);
+
+        const auto host_push = recv_snap_packets(us_host.udp);
+        REQUIRE(host_push[0].cmd == 0x06u && host_push[0].payload.size() == 264u);
+        REQUIRE(host_push[0].session_id == pal_peer.user_id);
+    }
+
+    // Test cmd 0x10 Waiting-Room Unicast relay (verifying hdr.session_id == sender_user_id!)
+    {
+        std::vector<std::uint8_t> u10(12u, 0u);
+        write_u32_be(u10.data(), pal_peer.user_id);
+        u10[4] = 0x00u;
+        u10[8] = 0x01u;  // JoinSlotAck
+        SnapService::WirePacket p10{};
+        p10.flags = 0x8000u;
+        p10.cmd = 0x10u;
+        p10.session_id = us_host.session_id;
+        p10.seq = us_host.rel_seq++;
+        p10.payload = u10;
+        const SnapService::WirePacket a10[1] = {p10};
+        REQUIRE(us_host.udp.send_to(us_host.srv_ip, us_host.srv_port, SnapService::serialize_datagram(a10)));
+
+        const auto rx10 = recv_snap_packets(pal_peer.udp);
+        REQUIRE(rx10[0].cmd == 0x10u && rx10[0].session_id == us_host.user_id);
+    }
+
+    // 4. JP File 2 Client logs into KDDI CRS -> cnLBS -> joins the SAME room -> launches match -> GSLOGIN!
+    std::string jp_sess8;
+    {
+        const std::string crs_start =
+            http_request(ports.http_port, "POST", "/00000010/CRS-login.jsp", "username=yoko&password=umb");
+        // Verify strict two-comment parser rule: <!--CRS-game-start--> separate from <!--<CSV>
+        const std::size_t kw = crs_start.find("<!--CRS-game-start-->");
+        const std::size_t csv = crs_start.find("<!--<CSV>");
+        REQUIRE(kw != std::string::npos && csv != std::string::npos && kw < csv);
+        const std::size_t ok_q = crs_start.find("\"OK\",\n\"");
+        REQUIRE(ok_q != std::string::npos);
+        jp_sess8 = crs_start.substr(ok_q + 7u, 8u);
+        REQUIRE(jp_sess8.size() == 8u);
+
+        const std::string lbs_info = http_request(
+            ports.http_port, "POST", "/00000010/CRS-lbs-info-get.jsp", "connection-id=" + jp_sess8 + "&user-id=yoko");
+        REQUIRE(lbs_info.find("<!--CRS-lbs-info-get-->") != std::string::npos);
+        REQUIRE(lbs_info.find(":" + std::to_string(ports.f2_lbs_tcp_port)) != std::string::npos);
+    }
+
+    std::uint16_t gs_port_from_lbs = 0;
+    {
+        BlockingTcpClient lbs("127.0.0.1", ports.f2_lbs_tcp_port);
+        // Server speaks first: 0x6101 LOGIN query
+        const auto m_hello = recv_lbs_msg(lbs);
+        REQUIRE(m_hello.cmd == 0x6101u && m_hello.qsw == 0x01u && m_hello.payload.size() == 2u);
+        const std::uint16_t seed = read_u16_be(m_hello.payload.data());
+
+        // Client answers 0x6101 + F2 0x61A0
+        std::vector<std::uint8_t> ans6101;
+        append_u16_be(ans6101, 10u);
+        const std::string mm10 = mmbbc_encode(jp_sess8, m_hello.pkt_id);
+        ans6101.insert(ans6101.end(), mm10.begin(), mm10.end());
+        const auto empty_pw = encode_jp_enc_bytes({}, seed, m_hello.pkt_id);
+        ans6101.insert(ans6101.end(), empty_pw.begin(), empty_pw.end());
+        send_lbs_msg(lbs, 0x02u, 0x6101u, m_hello.pkt_id, ans6101);
+
+        const std::uint8_t f2_61a0[1] = {1u};
+        send_lbs_msg(lbs, 0x01u, 0x61A0u, 2u, f2_61a0);
+
+        LbsMsg m_ver{};
+        for (int i = 0; i < 2; ++i) {
+            auto m = recv_lbs_msg(lbs);
+            if (m.cmd == 0x6103u) m_ver = m;
+        }
+        REQUIRE(m_ver.cmd == 0x6103u);
+
+        // Answer 0x6103 -> receive 0x6131 IDHNPAIRS
+        std::vector<std::uint8_t> ver_ans(33u, 0u);
+        send_lbs_msg(lbs, 0x02u, 0x6103u, m_ver.pkt_id, ver_ans);
+        const auto m_idhn = recv_lbs_msg(lbs);
+        REQUIRE(m_idhn.cmd == 0x6131u);
+
+        // Send 0x6132 HNSELECT ("******", "YOKO") -> receive 0x6132 + 0x6104 LOGIN_DONE
+        const std::string stars = "******";
+        const std::string nick = "YOKO";
+        auto h_in = encode_jp_enc_bytes(
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(stars.data()), stars.size()), seed, 5u);
+        const auto n_in = encode_jp_enc_bytes(
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(nick.data()), nick.size()), seed, 5u);
+        h_in.insert(h_in.end(), n_in.begin(), n_in.end());
+        send_lbs_msg(lbs, 0x01u, 0x6132u, 5u, h_in);
+        const auto m_hn = recv_lbs_msg(lbs);
+        const auto m_done = recv_lbs_msg(lbs);
+        REQUIRE(m_hn.cmd == 0x6132u && m_done.cmd == 0x6104u);
+
+        // Download File 2 PlazaTable (0x6881 + 0x6882)
+        send_lbs_msg(lbs, 0x01u, 0x6881u, 6u, {});
+        const auto m_dl_list = recv_lbs_msg(lbs);
+        REQUIRE(m_dl_list.cmd == 0x6881u && m_dl_list.payload[0] == 3u &&
+                read_u32_be(m_dl_list.payload.data() + 1u) == 0x025Du);
+
+        std::vector<std::uint8_t> q6882 = {0u};
+        append_u32_be(q6882, 0u);
+        append_u32_be(q6882, 605u);
+        send_lbs_msg(lbs, 0x01u, 0x6882u, 7u, q6882);
+        const auto m_dl_data = recv_lbs_msg(lbs);
+        REQUIRE(m_dl_data.cmd == 0x6882u && m_dl_data.payload.size() == 11u + 605u);
+
+        // Select Plaza 10 (0x6207), Area 1 (0x6305), Join Slot 1 (0x6406) — same room as US & PAL SNAP clients!
+        const std::uint8_t p10[2] = {0x00, 10u};
+        send_lbs_msg(lbs, 0x01u, 0x6207u, 8u, p10);
+        REQUIRE(recv_lbs_msg(lbs).cmd == 0x6207u);
+
+        const std::uint8_t a01[2] = {0x00, 1u};
+        send_lbs_msg(lbs, 0x01u, 0x6305u, 9u, a01);
+        REQUIRE(recv_lbs_msg(lbs).cmd == 0x6305u);
+
+        const std::uint8_t s01[2] = {0x00, 1u};
+        send_lbs_msg(lbs, 0x01u, 0x6406u, 10u, s01);
+        const auto m_join = recv_lbs_msg(lbs);
+        REQUIRE(m_join.cmd == 0x6406u && m_join.err == 0u);
+
+        // Start match (0x6508) -> receive 0x6910 GETREADY -> query 0x6911, 0x6912, 0x6914, 0x6916 -> 0x6002 LOBBY_LEAVE
+        send_lbs_msg(lbs, 0x10u, 0x6508u, 11u, {});
+        REQUIRE(recv_lbs_msg(lbs).cmd == 0x6910u);
+
+        send_lbs_msg(lbs, 0x01u, 0x6911u, 12u, {});
+        const auto m_pcount = recv_lbs_msg(lbs);
+        REQUIRE(m_pcount.payload[0] == 3u);  // US host (slot 0) + PAL peer (slot 1) + JP peer (slot 2)!
+
+        const std::uint8_t zero1[1] = {0u};
+        send_lbs_msg(lbs, 0x01u, 0x6912u, 13u, zero1);
+        const auto m_pnum = recv_lbs_msg(lbs);
+        REQUIRE(m_pnum.payload[0] == 3u);  // 1-based player 3 -> slot 2!
+
+        send_lbs_msg(lbs, 0x01u, 0x6914u, 14u, {});
+        const auto m_rule = recv_lbs_msg(lbs);
+        REQUIRE(m_rule.payload.size() == 34u);  // File 2 requires 2 + 32 = 34 bytes!
+
+        send_lbs_msg(lbs, 0x01u, 0x6916u, 15u, {});
+        const auto m_gsi = recv_lbs_msg(lbs);
+        REQUIRE(m_gsi.payload.size() == 14u);
+        gs_port_from_lbs = read_u16_be(m_gsi.payload.data() + 8u);
+        REQUIRE(gs_port_from_lbs == ports.f2_gs_tcp_port);
+
+        send_lbs_msg(lbs, 0x01u, 0x6002u, 16u, {});
+        REQUIRE(recv_lbs_msg(lbs).cmd == 0x6002u);
+    }
+
+    // Start SNAP game session on US host too (cmd 0x0D [1])
+    {
+        const std::uint8_t en1[4] = {0, 0, 0, 1};
+        const auto r0d = us_host.call_reliable(0u, 0x0Du, en1);
+        REQUIRE(r0d.cmd == 0x28u && read_u32_be(r0d.payload.data()) == 0x0Du);
+        // Drain cmd 0x0C push on pal_peer
+        (void)recv_snap_packets(pal_peer.udp);
+    }
+
+    // 5. Connect JP TCP Game Relay & verify bidirectional cross-region mcsls bridging!
+    {
+        BlockingTcpClient gs("127.0.0.1", gs_port_from_lbs);
+        const auto gs_hello = gs.recv_exact(12);
+        REQUIRE(gs_hello[0] == 0x28u && gs_hello[1] == 0x01u && read_u16_be(gs_hello.data() + 2u) == 0x1031u);
+        const std::uint16_t gs_pid = read_u16_be(gs_hello.data() + 6u);
+
+        std::vector<std::uint8_t> gs_ans = {0x82u, 0x02u, 0x10u, 0x31u, 0x00u, 0x0Au, 0u, 0u, 0x00u, 0xFFu, 0xFFu, 0xFFu};
+        write_u16_be(gs_ans.data() + 6u, gs_pid);
+        const std::string gs_mm = mmbbc_encode(jp_sess8, gs_pid);
+        gs_ans.insert(gs_ans.end(), gs_mm.begin(), gs_mm.end());
+        gs.send_all(gs_ans);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+        // 5a. US SNAP host sends a 38-byte inner mcsls record (2 + 36 = 38B -> outer JP wire_len would be 40 = 0x28,
+        // so WorldState MUST pad to 0x29 = 41B with tag 0x70 | 0!).
+        std::vector<std::uint8_t> inner38(38u, 0xABu);
+        write_u16_le(inner38.data(), static_cast<std::uint16_t>((0u << 12) | 36u));  // slot 0, app_len 36
+
+        SnapService::WirePacket mcs_tx{};
+        mcs_tx.flags = 0xA000u;
+        mcs_tx.cmd = 0x0Fu;
+        mcs_tx.session_id = us_host.session_id;
+        mcs_tx.seq = us_host.rel_seq++;
+        mcs_tx.payload = inner38;
+        const SnapService::WirePacket a_mcs[1] = {mcs_tx};
+        REQUIRE(us_host.udp.send_to(us_host.srv_ip, us_host.srv_port, SnapService::serialize_datagram(a_mcs)));
+
+        // PAL SNAP peer receives raw 38B inner mcsls record via SNAP cmd 0x0F
+        const auto pal_rx = recv_snap_packets(pal_peer.udp);
+        REQUIRE(pal_rx[0].cmd == 0x0Fu && pal_rx[0].payload == inner38);
+
+        // JP TCP peer receives 41B (0x29) 0x70-padded outer mcsls frame!
+        const auto jp_rx41 = gs.recv_exact(41u);
+        REQUIRE(jp_rx41[0] == 0x29u && jp_rx41[1] == 0x70u);
+        REQUIRE(std::memcmp(jp_rx41.data() + 2u, inner38.data(), 38u) == 0);
+
+        // 5b. JP TCP peer sends a 250-byte fragmented inner mcsls record (0x50 first 198B + 0x40 continuation)
+        // -> US SNAP host & PAL SNAP peer MUST receive the reassembled 252-byte inner record!
+        std::vector<std::uint8_t> big_inner(252u);
+        write_u16_le(big_inner.data(), static_cast<std::uint16_t>((2u << 12) | 250u));  // slot 2, app_len 250
+        for (std::size_t i = 2; i < big_inner.size(); ++i) big_inner[i] = static_cast<std::uint8_t>(i & 0xFFu);
+
+        const auto jp_frags = WorldState::encode_inner_to_jp_frames(2u, big_inner);
+        REQUIRE(jp_frags.size() == 2u && jp_frags[0][0] == 200u && (jp_frags[0][1] & 0xF0u) == 0x50u);
+        for (const auto& f : jp_frags) gs.send_all(f);
+
+        const auto us_rx_big = recv_snap_packets(us_host.udp);
+        REQUIRE(us_rx_big[0].cmd == 0x0Fu && us_rx_big[0].payload == big_inner);
+
+        // 5c. Check /api/status JSON & EmbeddedHost::snapshot() while match is live
+        const auto snap = host.snapshot();
+        REQUIRE(snap.running);
+        REQUIRE(snap.reobf2.online_players == 3u);
+        REQUIRE(snap.reobf2.active_matches == 1u);
+
+        const std::string status_resp = http_request(ports.http_port, "GET", "/api/status");
+        REQUIRE(status_resp.find("\"reobf2\":{\"enabled\":true,\"online_players\":3") != std::string::npos);
+    }
+
+    // 6. Verify File 1 (reobf1) US SNAP ("obmft", "obms01..05", "obmf01..20") + JP File 1 CRS & 18B 0x6914 + Discord card template
+    {
+        struct DiscordFieldStub {
+            std::string id;
+            std::string label;
+            bool enabled = true;
+            bool is_inline = true;
+        };
+        struct DiscordCardStub {
+            std::string bot_username;
+            std::string title_us;
+            std::string title_pal;
+            std::string title_jp;
+            std::string mission_subtitle_prefix;
+            std::string host_prefix;
+            bool player_show_codename = true;
+            std::vector<DiscordFieldStub> fields;
+        };
+        const auto f1_card = openmedius::make_discord_card<DiscordCardStub>("reobf1");
+        const auto f2_card = openmedius::make_discord_card<DiscordCardStub>("reobf2");
+        REQUIRE(f1_card.title_us.find("Resident Evil Outbreak (") != std::string::npos);
+        REQUIRE(f2_card.title_us.find("File #2") != std::string::npos);
+        REQUIRE(f1_card.fields.size() == 8u);
+
+        SnapClientHelper f1_us;
+        f1_us.open(ports.snap_udp_port);
+        f1_us.login("mark@cei-auth", "guard", 0x0000CAE0u);  // US File 1 SKU 51936
+
+        // Query "obmft" exact + "obms01".."obms05" range + "obmf01".."obmf99" range
+        std::vector<std::uint8_t> q_gate = {0, 0, 0, 8, 1, 0, 0, 0, 'N', 'A', 'M', 'E', 0x41u};
+        q_gate.resize(q_gate.size() + 16u, 0u);
+        std::memcpy(q_gate.data() + q_gate.size() - 16u, "obmft", 5u);
+        const auto r_gate = f1_us.call_reliable(0x1000u, 0x48u, q_gate);
+        REQUIRE(r_gate.cmd == 0x48u && read_u32_be(r_gate.payload.data() + 8u) == 1u);
+
+        std::vector<std::uint8_t> q_free = {0, 0, 0, 32, 2, 0, 0, 0};
+        q_free.insert(q_free.end(), {'N', 'A', 'M', 'E', 0x44u});
+        q_free.resize(q_free.size() + 16u, 0u);
+        std::memcpy(q_free.data() + q_free.size() - 16u, "obmf01", 6u);
+        q_free.insert(q_free.end(), {'N', 'A', 'M', 'E', 0x46u});
+        q_free.resize(q_free.size() + 16u, 0u);
+        std::memcpy(q_free.data() + q_free.size() - 16u, "obmf99", 6u);
+        const auto r_free = f1_us.call_reliable(0x1000u, 0x48u, q_free);
+        REQUIRE(r_free.cmd == 0x48u && read_u32_be(r_free.payload.data() + 8u) == 20u);
+
+        // JP File 1 CRS (/00000002/) must return EAST TOWN,1 and WEST TOWN,2 + 0x6881 err=0xFF + 18B 0x6914
+        const std::string f1_crs =
+            http_request(ports.http_port, "POST", "/00000002/CRS-login.jsp", "username=jim&password=coin");
+        const std::size_t f1_ok = f1_crs.find("\"OK\",\n\"");
+        REQUIRE(f1_ok != std::string::npos);
+        const std::string f1_sess8 = f1_crs.substr(f1_ok + 7u, 8u);
+        const std::string f1_lbs_info = http_request(
+            ports.http_port, "POST", "/00000002/CRS-lbs-info-get.jsp", "connection-id=" + f1_sess8 + "&user-id=jim");
+        REQUIRE(f1_lbs_info.find("EAST TOWN,1") != std::string::npos);
+        REQUIRE(f1_lbs_info.find("WEST TOWN,2") != std::string::npos);
+
+        BlockingTcpClient f1_lbs("127.0.0.1", ports.f1_lbs_tcp_port);
+        const auto fh = recv_lbs_msg(f1_lbs);
+        const std::uint16_t fseed = read_u16_be(fh.payload.data());
+        std::vector<std::uint8_t> fa6101;
+        append_u16_be(fa6101, 10u);
+        const std::string fmm = mmbbc_encode(f1_sess8, fh.pkt_id);
+        fa6101.insert(fa6101.end(), fmm.begin(), fmm.end());
+        const auto fpw = encode_jp_enc_bytes({}, fseed, fh.pkt_id);
+        fa6101.insert(fa6101.end(), fpw.begin(), fpw.end());
+        send_lbs_msg(f1_lbs, 0x02u, 0x6101u, fh.pkt_id, fa6101);
+
+        const auto fver = recv_lbs_msg(f1_lbs);
+        REQUIRE(fver.cmd == 0x6103u);
+        send_lbs_msg(f1_lbs, 0x02u, 0x6103u, fver.pkt_id, std::vector<std::uint8_t>(33u, 0u));
+        REQUIRE(recv_lbs_msg(f1_lbs).cmd == 0x6131u);
+
+        const std::string stars = "******";
+        const std::string jnick = "JIM";
+        auto jh = encode_jp_enc_bytes(
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(stars.data()), stars.size()), fseed, 4u);
+        const auto jn = encode_jp_enc_bytes(
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(jnick.data()), jnick.size()), fseed, 4u);
+        jh.insert(jh.end(), jn.begin(), jn.end());
+        send_lbs_msg(f1_lbs, 0x01u, 0x6132u, 4u, jh);
+        REQUIRE(recv_lbs_msg(f1_lbs).cmd == 0x6132u);
+        REQUIRE(recv_lbs_msg(f1_lbs).cmd == 0x6104u);
+
+        send_lbs_msg(f1_lbs, 0x01u, 0x6881u, 5u, {});
+        const auto fdl = recv_lbs_msg(f1_lbs);
+        REQUIRE(fdl.cmd == 0x6881u && fdl.err == 0xFFu);  // Preserves File 1 disc dictionary!
+
+        send_lbs_msg(f1_lbs, 0x01u, 0x6914u, 6u, {});
+        const auto frule = recv_lbs_msg(f1_lbs);
+        REQUIRE(frule.cmd == 0x6914u && frule.payload.size() == 18u);  // File 1 requires 2 + 16 = 18 bytes!
+    }
+
+    host.stop();
+}
+
+}  // namespace
+
+int main() {
+    try {
+        std::cout << "[test] running crypto & wire codec checks...\n";
+        test_crypto_and_codecs();
+
+        std::cout << "[test] running end-to-end US/PAL SNAP + JP cnLBS/GSLOGIN + cross-region mcsls suite...\n";
+        test_end_to_end_server_and_cross_region_bridge();
+
+        std::cout << "[test] ALL TESTS PASSED.\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        std::cerr << "[test] FAILED: " << ex.what() << "\n";
+        return 1;
+    }
+}
