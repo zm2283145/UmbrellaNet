@@ -144,7 +144,11 @@ void App01Gate::send_packet(ClientSession& sess,
 }
 
 std::string App01Gate::notice_body_for_path(std::string_view path) const {
-    if (path.find("DATABASE") != std::string_view::npos) return opts_.f1_database;
+    if (path.find("DATABASE") != std::string_view::npos) {
+        const bool is_f2 = path.starts_with("04/") || path.starts_with("06/");
+        return world_.render_database_html(is_f2 ? GameTitle::File2 : GameTitle::File1,
+                                           is_f2 ? opts_.f2_database : opts_.f1_database);
+    }
     if (path.find("TOP_INFOR") == std::string_view::npos) return {};
     if (path.starts_with("04/") || path.starts_with("06/")) return opts_.f2_top_infor;
     return opts_.f1_top_infor;
@@ -297,8 +301,24 @@ void App01Gate::handle_packet(ClientSession& sess,
         return;
     }
 
-    // 8. (0x63, 0x01..0x07) Client Telemetry / Stats Upload -> ACK
+    // 8. (0x63, 0x01..0x07) Client Post-Game Score / Telemetry Upload (SLUS_207.65 0x001F5CC0) -> record & ACK
     if (major == 0x63u && pkt_type == 0x01u) {
+        if (minor == 0x01u && body.size() >= 17u) {
+            MatchClearRecord rec;
+            rec.game = (sess.game_no == 4u) ? GameTitle::File2 : GameTitle::File1;
+            rec.scenario_id = body[1];
+            rec.difficulty = body[2];
+            std::size_t off = 3u;
+            if (auto gsess = decode_minamioh_str(body, off, sess.salt, seq)) {
+                rec.gamesess = *gsess;
+                if (off + 10u <= body.size()) {
+                    off += 2u;  // 2 status bytes before clear_time & result_points
+                    rec.clear_time_frames = read_u32_be(body.data() + off);
+                    rec.result_points = read_u32_be(body.data() + off + 4u);
+                }
+                world_.record_match_result(std::move(rec));
+            }
+        }
         send_packet(sess, 0x02u, 0x63u, minor, seq, 0, {});
         return;
     }
@@ -404,7 +424,15 @@ void App01Gate::handle_packet(ClientSession& sess,
             std::vector<std::uint8_t> out;
             out.push_back(count);
             for (std::uint8_t i = 0; i < count; ++i) {
-                append_u16_be(out, 0u);  // current_players in plaza
+                std::uint16_t cur_pl = 0u;
+                for (const auto& p : plazas) {
+                    if (p.snap_channel_prefix == prefixes[i]) {
+                        cur_pl = static_cast<std::uint16_t>(
+                            std::min<std::uint32_t>(world_.count_players_in_plaza(GameTitle::File2, p.plaza_id), 65535u));
+                        break;
+                    }
+                }
+                append_u16_be(out, cur_pl);
             }
             append_minamioh_str(out, cat_name, sess.salt, seq);
             send_packet(sess, 0x02u, 0x65u, 0x10u, seq, 0, out);

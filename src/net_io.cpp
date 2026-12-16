@@ -314,10 +314,12 @@ void TcpListener::poll(int timeout_ms, const Handlers& handlers) {
 
 #ifdef _WIN32
     using PollFd = WSAPOLLFD;
-    auto do_poll = [](PollFd* fds, ULONG nfds, INT ms) { return ::WSAPoll(fds, nfds, ms); };
+    using PollCount = ULONG;
+    auto do_poll = [](PollFd* fds, PollCount nfds, INT ms) { return ::WSAPoll(fds, nfds, ms); };
 #else
     using PollFd = struct pollfd;
-    auto do_poll = [](PollFd* fds, nfds_t nfds, int ms) { return ::poll(fds, nfds, ms); };
+    using PollCount = nfds_t;
+    auto do_poll = [](PollFd* fds, PollCount nfds, int ms) { return ::poll(fds, nfds, ms); };
 #endif
 
     std::vector<PollFd> fds;
@@ -338,7 +340,7 @@ void TcpListener::poll(int timeout_ms, const Handlers& handlers) {
         conn_ids.push_back(id);
     }
 
-    (void)do_poll(fds.data(), static_cast<decltype(fds.size())>(fds.size()), timeout_ms);
+    (void)do_poll(fds.data(), static_cast<PollCount>(fds.size()), timeout_ms);
 
     // 1. Accept new incoming connections
     if (fds[0].revents & (POLLRDNORM | POLLIN)) {

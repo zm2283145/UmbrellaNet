@@ -129,6 +129,7 @@ private:
 
     SnapSession* find_session_by_user(std::uint32_t user_id);
     SnapSession* find_session_by_endpoint(std::uint32_t peer_ip, std::uint16_t peer_port);
+    std::uint32_t channel_population(const AreaChannel& ch) const;
 
     const ServerOptions& opts_;
     WorldState& world_;

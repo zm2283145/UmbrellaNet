@@ -7,6 +7,8 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <set>
+#include <sstream>
 
 namespace umbrellanet {
 
@@ -58,7 +60,7 @@ void WorldState::init_topology() {
             0x001F,
             0x001F,
             5,
-            20,
+            30,
         },
         PlazaDefinition{
             2,
@@ -72,7 +74,7 @@ void WorldState::init_topology() {
             0x001F,
             0x001F,
             20,
-            20,
+            30,
         },
     };
 
@@ -141,7 +143,7 @@ void WorldState::init_topology() {
         pd.scenario_mask = s.scen_mask;
         pd.scenario_mask2 = s.scen_force;
         pd.area_count = 10;
-        pd.rooms_per_area = 20;
+        pd.rooms_per_area = 30;
         f2_plazas_.push_back(pd);
 
         for (std::uint16_t a = 1; a <= pd.area_count; ++a) {
@@ -349,13 +351,13 @@ GameRoom* WorldState::create_room(GameTitle game,
     const AreaChannel* ch = find_channel_by_oid(channel_oid);
     if (!ch || ch->plaza_id == 0) return nullptr;
 
-    // Pick first free slot_id (1..20) in this Area if preferred_slot_id is 0 or occupied.
+    // Pick first free slot_id (1..30) in this Area if preferred_slot_id is 0 or occupied.
     std::uint16_t chosen_slot = 0;
-    if (preferred_slot_id >= 1 && preferred_slot_id <= 20 &&
+    if (preferred_slot_id >= 1 && preferred_slot_id <= 30 &&
         find_room_by_slot(game, ch->plaza_id, ch->area_id, preferred_slot_id) == nullptr) {
         chosen_slot = preferred_slot_id;
     } else {
-        for (std::uint16_t s = 1; s <= 20; ++s) {
+        for (std::uint16_t s = 1; s <= 30; ++s) {
             if (find_room_by_slot(game, ch->plaza_id, ch->area_id, s) == nullptr) {
                 chosen_slot = s;
                 break;
@@ -378,15 +380,13 @@ GameRoom* WorldState::create_room(GameTitle game,
     room.room_stat = stat_init;
     room.jp_status = (host_member.transport == TransportKind::JpTcp) ? 2u : 3u;
     room.created_ms = steady_millis();
-
-    // Decode SNAP STAT bitpack if provided: (packed << 1)
-    if (stat_init != 0 && (stat_init & 0x40000000u) == 0) {
-        const std::uint32_t packed = stat_init >> 1;
-        const std::uint16_t scen = static_cast<std::uint16_t>(packed & 0xFFu);
-        if (scen != 0) room.scenario_id = scen;
-        room.difficulty = static_cast<std::uint8_t>((packed >> 10) & 0x3u);
-        room.friendly_fire = static_cast<std::uint8_t>((packed >> 12) & 0x3u);
+    // Default Scenario Mode (Town 1, obms01..obms05) scenario_id to ch->area_id (1..5) if stat_init omits it.
+    if (game == GameTitle::File1 && ch->plaza_id == 1u && ch->area_id >= 1u && ch->area_id <= 5u) {
+        room.scenario_id = ch->area_id;
         room.jp_prop = (0x0011u << 16) | room.scenario_id;
+    }
+    if (stat_init != 0) {
+        apply_snap_stat_to_room(room, stat_init);
     }
 
     RoomMember host = host_member;
@@ -506,6 +506,93 @@ std::uint32_t WorldState::start_match(std::uint32_t room_oid) {
     room->room_stat |= 0x40000000u;
     room->jp_status = 4u;
     return room->gamesess_id;
+}
+
+void WorldState::apply_snap_stat_to_room(GameRoom& room, std::uint32_t stat_val) {
+    room.room_stat = stat_val;
+    if ((stat_val & 0x40000000u) != 0u) {
+        room.jp_status = 4u;
+    }
+    const std::uint32_t packed = (stat_val & ~0x40000000u) >> 1;
+    if (packed != 0u) {
+        const std::uint16_t scen = static_cast<std::uint16_t>(packed & 0xFFu);
+        if (scen != 0u) room.scenario_id = scen;
+        room.difficulty = static_cast<std::uint8_t>((packed >> 10) & 0x3u);
+        room.friendly_fire = static_cast<std::uint8_t>((packed >> 12) & 0x3u);
+        room.jp_prop = (0x0011u << 16) | room.scenario_id;
+    }
+}
+
+std::uint32_t WorldState::count_players_in_plaza(GameTitle game, std::uint16_t plaza_id) const {
+    std::set<std::uint32_t> uids;
+    for (const auto& [oid, rm] : rooms_) {
+        if (rm.game == game && (plaza_id == 0u || rm.plaza_id == plaza_id)) {
+            for (const auto& m : rm.members) uids.insert(m.user_id);
+        }
+    }
+    return static_cast<std::uint32_t>(uids.size());
+}
+
+void WorldState::record_match_result(MatchClearRecord rec) {
+    rec.recorded_ms = steady_millis();
+    auto& vec = (rec.game == GameTitle::File1) ? f1_results_ : f2_results_;
+    vec.push_back(std::move(rec));
+    if (vec.size() > 50u) {
+        vec.erase(vec.begin());
+    }
+}
+
+const std::vector<MatchClearRecord>& WorldState::recent_results(GameTitle game) const noexcept {
+    return game == GameTitle::File1 ? f1_results_ : f2_results_;
+}
+
+std::string WorldState::render_database_html(GameTitle game, std::string_view fallback_html) const {
+    // If caller supplied custom non-HTML tag markup or explicit custom HTML without our default marker, preserve it
+    // unless it contains our default header or is empty.
+    if (!fallback_html.empty() && fallback_html.find("UMBRELLANET") == std::string_view::npos) {
+        return std::string(fallback_html);
+    }
+
+    std::size_t open_rooms = 0;
+    std::size_t active_matches = 0;
+    std::size_t room_players = 0;
+    for (const auto& [oid, rm] : rooms_) {
+        if (rm.game != game) continue;
+        room_players += rm.members.size();
+        if (rm.jp_status == 4u || (rm.room_stat & 0x40000000u) != 0u) ++active_matches;
+        else ++open_rooms;
+    }
+
+    std::ostringstream oss;
+    oss << "<HTML><HEAD><TITLE>UmbrellaNet Database</TITLE></HEAD>"
+        << "<!--<GAME-STYLE>\"BACK=ON:mmbb://BACK_TO_MENU\"</GAME-STYLE>-->"
+        << "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66CCFF\"><CENTER>"
+        << "<H3>" << (game == GameTitle::File1 ? "OUTBREAK SURVIVOR DATABASE" : "OUTBREAK FILE #2 DATABASE") << "</H3>"
+        << "<TABLE BORDER=\"1\" CELLPADDING=\"4\">"
+        << "<TR><TD>Registered Accounts</TD><TD>" << accounts_.size() << "</TD></TR>"
+        << "<TR><TD>Waiting Rooms</TD><TD>" << open_rooms << "</TD></TR>"
+        << "<TR><TD>Active Matches</TD><TD>" << active_matches << "</TD></TR>"
+        << "<TR><TD>Players in Rooms</TD><TD>" << room_players << "</TD></TR>"
+        << "</TABLE>";
+
+    const auto& results = recent_results(game);
+    if (!results.empty()) {
+        oss << "<H4>RECENT SCENARIO CLEARS &amp; RANKING</H4>"
+            << "<TABLE BORDER=\"1\" CELLPADDING=\"3\">"
+            << "<TR><TD>Scenario</TD><TD>Clear Time</TD><TD>Points</TD></TR>";
+        const std::size_t count = std::min<std::size_t>(results.size(), 8u);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& r = results[results.size() - 1u - i];
+            const std::uint32_t total_sec = r.clear_time_frames / 60u;
+            oss << "<TR><TD>#" << static_cast<unsigned>(r.scenario_id) << "</TD><TD>"
+                << (total_sec / 60u) << "m " << (total_sec % 60u) << "s</TD><TD>"
+                << r.result_points << " P</TD></TR>";
+        }
+        oss << "</TABLE>";
+    }
+    oss << "<P><A HREF=\"mmbb://BACK_TO_MENU\">Return to Lobby</A></P>"
+        << "</CENTER></BODY></HTML>";
+    return oss.str();
 }
 
 std::vector<std::vector<std::uint8_t>> WorldState::encode_inner_to_jp_frames(

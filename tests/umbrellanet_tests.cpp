@@ -1063,6 +1063,136 @@ void test_end_to_end_server_and_cross_region_bridge() {
         REQUIRE(read_u32_be(r43[0].payload.data()) == david_uid);
         REQUIRE(read_u32_be(r43[0].payload.data() + 8u) == 240u);
         REQUIRE(std::memcmp(r43[0].payload.data() + 12u, expected_profile.data(), 240u) == 0);
+
+        // 8. Verify OpenSN@P parity items:
+        //    (a) "obmft" Server Select population via cmd 0x09 ("USER") & cmd 0x48,
+        //    (b) Scenario Mode (DOWN TOWN obms01..obms05) + 8-byte retail cmd 0x08 (kkSetRoomAttr "STAT"),
+        //    (c) Post-game lobby return via cmd 0x0D (0xF7E00001) + immediate next-game room creation without restart,
+        //    (d) app01 (0x63, 0x01) post-game score upload + HTML 3.2 "01/DATABASE.HTM" ranking render!
+        const std::uint32_t obmft_oid = read_u32_be(r_gate.payload.data() + 12u + 0x20u);
+        std::vector<std::uint8_t> q09_obmft;
+        append_u32_be(q09_obmft, obmft_oid);
+        append_u32_be(q09_obmft, 0x55534552u);  // "USER"
+        const auto r09_obmft = f1_us.call_reliable(0x1000u, 0x09u, q09_obmft);
+        REQUIRE(r09_obmft.cmd == 0x09u && r09_obmft.payload.size() == 12u);
+        // mark + david (+ jim in F1) are online -> Server Select "obmft" USER count >= 2!
+        REQUIRE(read_u32_be(r09_obmft.payload.data() + 8u) >= 2u);
+
+        // Search Scenario Mode channels ("obms01".."obms05")
+        std::vector<std::uint8_t> q_scen = {0, 0, 0, 5, 2, 0, 0, 0};
+        q_scen.insert(q_scen.end(), {'N', 'A', 'M', 'E', 0x44u});
+        q_scen.resize(q_scen.size() + 16u, 0u);
+        std::memcpy(q_scen.data() + q_scen.size() - 16u, "obms01", 6u);
+        q_scen.insert(q_scen.end(), {'N', 'A', 'M', 'E', 0x46u});
+        q_scen.resize(q_scen.size() + 16u, 0u);
+        std::memcpy(q_scen.data() + q_scen.size() - 16u, "obms05", 6u);
+        const auto r_scen = f1_us.call_reliable(0x1000u, 0x48u, q_scen);
+        REQUIRE(r_scen.cmd == 0x48u && read_u32_be(r_scen.payload.data() + 8u) == 5u);
+        const std::uint32_t obms03_oid = read_u32_be(r_scen.payload.data() + 12u + 2u * 36u + 0x20u);  // Scenario 3 (The Hive)
+
+        // Join obms03 (4-byte retail kkJoinChan payload) + create room + send 8-byte retail kkSetRoomAttr("STAT")
+        std::vector<std::uint8_t> j_obms;
+        append_u32_be(j_obms, obms03_oid);
+        REQUIRE(f1_us.call_reliable(0x1000u, 0x06u, j_obms).cmd == 0x28u);
+
+        std::vector<std::uint8_t> cr_scen(44u, 0u);
+        std::memcpy(cr_scen.data(), "HIVE RUN", 8u);
+        write_u32_be(cr_scen.data() + 0x10u, 4u);
+        write_u32_be(cr_scen.data() + 0x24u, 1u);
+        const auto r_cr_scen = f1_us.call_reliable(0x1000u, 0x04u, cr_scen);
+        REQUIRE(r_cr_scen.cmd == 0x28u);
+        const std::uint32_t scen_rm_oid = read_u32_be(r_cr_scen.payload.data() + 4u);
+
+        // Retail 8-byte cmd 0x08: [u32_be "STAT"][u32_be ((3 | (2 << 10)) << 1)] (Scenario 3, Hard difficulty)
+        const std::uint32_t stat_hard = (3u | (2u << 10)) << 1;
+        std::vector<std::uint8_t> set_stat8;
+        append_u32_be(set_stat8, 0x53544154u);
+        append_u32_be(set_stat8, stat_hard);
+        REQUIRE(set_stat8.size() == 8u);
+        const auto r08 = f1_us.call_reliable(0u, 0x08u, set_stat8);
+        REQUIRE(r08.cmd == 0x28u && read_u32_be(r08.payload.data()) == 0x08u);
+        REQUIRE(read_u32_be(r08.payload.data() + 12u) == stat_hard);
+
+        // Launch game (cmd 0x0D [1]), then return to lobby post-game via cmd 0x0D [0xF7E00001] & create next room!
+        const std::uint8_t p_start[4] = {0, 0, 0, 1};
+        REQUIRE(f1_us.call_reliable(0u, 0x0Du, p_start).cmd == 0x28u);
+        const std::uint8_t p_return[4] = {0xF7, 0xE0, 0x00, 0x01};
+        REQUIRE(f1_us.call_reliable(0u, 0x0Du, p_return).cmd == 0x28u);
+        REQUIRE(host.snapshot().reobf1.active_matches == 0u);
+        (void)scen_rm_oid;
+
+        // Upload post-game result via app01 (0x63, 0x01) and fetch "01/DATABASE.HTM" via (0x61, 0x01)+(0x61, 0x02)
+        {
+            BlockingTcpClient db_cli("127.0.0.1", ports.app01_tcp_port);
+            const auto h1 = db_cli.recv_exact(8);
+            const std::uint8_t ack1[8] = {0, 0, 0x02, 0x10, 0x01, h1[5], 0, 0xFF};
+            db_cli.send_all(ack1);
+            const auto h2 = db_cli.recv_exact(8);
+            const auto b2 = db_cli.recv_exact(2);
+            const std::uint16_t salt = read_u16_be(b2.data());
+
+            std::vector<std::uint8_t> sa;
+            append_minamioh_str(sa, "MC009", salt, h2[5]);
+            sa.push_back(0x01u);
+            sa.push_back(0x01u);
+            append_minamioh_str(sa, "1000", salt, h2[5]);
+            sa.insert(sa.end(), {1, 1, 1, 1});
+            std::vector<std::uint8_t> pkt2 = {0, 0, 0x02, 0x10, 0x02, h2[5], 0, 0xFF};
+            write_u16_be(pkt2.data(), static_cast<std::uint16_t>(sa.size()));
+            pkt2.insert(pkt2.end(), sa.begin(), sa.end());
+            db_cli.send_all(pkt2);
+            for (;;) {
+                const auto ph = db_cli.recv_exact(8);
+                const std::uint16_t plen = read_u16_be(ph.data());
+                if (plen) (void)db_cli.recv_exact(plen);
+                if (ph[3] == 0x60u && ph[4] == 0x01u) break;
+            }
+
+            // (0x63, 0x01) post-game clear upload: Scenario 3, Hard, clear_time = 54000 frames (15m 0s), 4250 P
+            std::vector<std::uint8_t> b63 = {1u, 3u, 2u};
+            append_minamioh_str(b63, "000000000000009", salt, 30u);
+            b63.push_back(1u);
+            b63.push_back(0u);
+            append_u32_be(b63, 54000u);
+            append_u32_be(b63, 4250u);
+            std::vector<std::uint8_t> q63 = {0, 0, 0x01, 0x63, 0x01, 30u, 0, 0xFF};
+            write_u16_be(q63.data(), static_cast<std::uint16_t>(b63.size()));
+            q63.insert(q63.end(), b63.begin(), b63.end());
+            db_cli.send_all(q63);
+            const auto r63 = db_cli.recv_exact(8);
+            REQUIRE(r63[2] == 0x02u && r63[3] == 0x63u && r63[6] == 0u);
+
+            // (0x61, 0x01) + (0x61, 0x02) fetch "01/DATABASE.HTM"
+            std::vector<std::uint8_t> b_db1;
+            append_u32_be(b_db1, 0u);
+            append_minamioh_str(b_db1, "01/DATABASE.HTM", salt, 31u);
+            std::vector<std::uint8_t> q_db1 = {0, 0, 0x01, 0x61, 0x01, 31u, 0, 0xFF};
+            write_u16_be(q_db1.data(), static_cast<std::uint16_t>(b_db1.size()));
+            q_db1.insert(q_db1.end(), b_db1.begin(), b_db1.end());
+            db_cli.send_all(q_db1);
+            const auto h_db1 = db_cli.recv_exact(8);
+            const auto p_db1 = db_cli.recv_exact(read_u16_be(h_db1.data()));
+            REQUIRE(p_db1[0] == 0x01u);
+
+            std::vector<std::uint8_t> b_db2;
+            append_minamioh_str(b_db2, "01/DATABASE.HTM", salt, 32u);
+            append_u32_be(b_db2, 0u);
+            append_u16_be(b_db2, 2048u);
+            std::vector<std::uint8_t> q_db2 = {0, 0, 0x01, 0x61, 0x02, 32u, 0, 0xFF};
+            write_u16_be(q_db2.data(), static_cast<std::uint16_t>(b_db2.size()));
+            q_db2.insert(q_db2.end(), b_db2.begin(), b_db2.end());
+            db_cli.send_all(q_db2);
+            const auto h_db2 = db_cli.recv_exact(8);
+            const auto p_db2 = db_cli.recv_exact(read_u16_be(h_db2.data()));
+            std::size_t doff = 0;
+            REQUIRE(decode_minamioh_str(p_db2, doff, salt, h_db2[5]).value_or("") == "01/DATABASE.HTM");
+            doff += 4u;
+            const std::string db_html = decode_minamioh_str(p_db2, doff, salt, h_db2[5]).value_or("");
+            REQUIRE(db_html.find("<HTML>") != std::string::npos);
+            REQUIRE(db_html.find("4250 P") != std::string::npos);
+            REQUIRE(db_html.find("mmbb://BACK_TO_MENU") != std::string::npos);
+            db_cli.close();
+        }
     }
 
     host.stop();

@@ -654,9 +654,9 @@ void JpTitleService::handle_lbs_packet(LbsClient& cli,
     }
 
     // --- Game Slots / Rooms (0x6401..0x6414, 0x6501..0x650A, 0x6601..0x660E) ---
-    case 0x6401u: {  // SLOTCOUNT
+    case 0x6401u: {  // SLOTCOUNT (30 game slots per Area)
         std::vector<std::uint8_t> out;
-        append_u16_be(out, 20u);
+        append_u16_be(out, 30u);
         send_lbs(cli, 0x02u, 0x6401u, pkt_id, 0x00u, out);
         return;
     }
@@ -1064,10 +1064,15 @@ void JpTitleService::handle_lbs_packet(LbsClient& cli,
     case 0x6802u: {  // lbs:// GETINFO / POSTINFO -> [PlainStr url][PlainStr html]
         std::size_t off = 0;
         const auto path = decode_jp_enc_str(payload, off, cli.xor_seed, pkt_id).value_or("DATABASE.HTM");
-        const std::string html =
-            "<HTML><BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\"><CENTER>"
-            "<H3>UmbrellaNet Information</H3><P>" +
-            path + "</P></CENTER></BODY></HTML>";
+        std::string html;
+        if (path.find("DATABASE") != std::string::npos || path.find("RANK") != std::string::npos) {
+            html = world_.render_database_html(title_, title_ == GameTitle::File1 ? opts_.f1_database : opts_.f2_database);
+        } else {
+            html =
+                "<HTML><BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\"><CENTER>"
+                "<H3>UmbrellaNet Information</H3><P>" +
+                path + "</P></CENTER></BODY></HTML>";
+        }
         std::vector<std::uint8_t> out;
         append_jp_plain_str(out, path);
         append_jp_plain_str(out, html);

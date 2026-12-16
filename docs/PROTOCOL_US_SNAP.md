@@ -69,6 +69,8 @@ Each encrypted string/data `blob` inside `body` has layout `[u16_be (N + 2)][u16
    - `(0x61, 0x01)` `[u32_be 0][blob("01/TOP_INFOR.HTM")]` -> Reply `[0x01][u32_be 0][blob(path)][u32_be size]` (or `[0x00]` if none), followed by `(0x61, 0x02)` chunk reads `[blob(path)][u32_be off][u16_be max]` -> `[blob(path)][u32_be off][blob(chunk)]` using `<BODY>...<END>` markup.
    - `(0x64, 0x01)` (`0`B) -> Reply `[u16_be 0]` (use built-in EULA).
    - `(0x62, 0x01)` `[blob("")]` -> Reply `[u8 0]`.
+   - In-lobby `lbs://lbs/01/DATABASE.HTM` (File 1) & `lbs://lbs/04/DATABASE.HTM` (File 2) strip `"lbs://lbs/"` and fetch `"01/DATABASE.HTM"` / `"04/DATABASE.HTM"` via `(0x61, 0x01)` & `(0x61, 0x02)`, rendered by the HTML 3.2 browser (`0x0058B800` -> `0x0058BF10`) with `<!--<GAME-STYLE>"BACK=ON:mmbb://BACK_TO_MENU"</GAME-STYLE>-->`.
+   - Post-game score/ranking upload `(0x63, 0x01)` (`0x001F5CC0`): sends `[u8 b0][u8 scenario][u8 diff][blob(gamesess)][u8×2][u32_be clear_time][u32_be result_points]...` -> Reply `(0x02, 0x63, 0x01)` (`0`B).
    - `(0x10, 0x04)` (`0`B) -> Reply `(0x10, 0x04)` (`0`B) **and keep TCP `ESTABLISHED` so the PS2 closes first** (see `ERR:D907` rule below), advancing client to `snap01:9090`.
 3. **File 2 (`game_no == 4`, US & PAL) Client Queries**:
    - `(0x61, 0x10)` (`0`B) -> Reply `[u16_be snap_port_or_0][blob(regweb_or_empty)][blob(snap_host_or_empty)]`.
@@ -128,16 +130,16 @@ Offset  Size  Type     Field          Description
 - **Via `cmd 0x28` (`AsyncReply`: `[u32_be subcmd][...]` / `cmd 0x27` `AsyncError`: `[u32_be subcmd][u32_be err]`)**:
   - `0x02` Logout (`[1, 0]`),
   - `0x04` Create Room (`44`B req -> `12`B reply `[0x04, new_room_oid, max_members]`),
-  - `0x05` Destroy Room (`[0x05, room_oid]`),
+  - `0x05` Destroy Room (`[0x05, room_oid]` + pushes `cmd 0x05` `[u32_be room_oid]` to remaining room peers),
   - `0x06` Join Channel (`flags=0xB000` -> `20`B `[0x06, chan_oid, cur, max, flags]`) vs Join Room (`flags=0xA000` -> `20`B `[0x06, room_oid, cur, max, room_stat]`),
   - `0x07` Leave Channel (`0xB000`) / Room (`0xA000`) (`8`B `[0x07, oid]`),
-  - `0x08` Set Room Attr (`[0x08, room_oid, fourcc, val_be]`),
+  - `0x08` Set Room Attr (`8`B retail req `[u32_be fourcc][u32_be val_be]` at `0x001E285C..0x001E2AA8` -> `16`B reply `[0x08, room_oid, fourcc, val_be]`),
   - `0x0C` Save Profile (`240`B req -> `8`B `[0x0C, 0]`),
-  - `0x0D` Start/End Game Session (`4`B `[param]` -> `8`B `[0x0D, 0]`).
-- **Sent Directly with `hdr.cmd == req.cmd` (`corr_id = 0` on final page)**:
-  - `0x09` Get Attr (`12`B `[oid, fourcc, val_be]`, preserving `0xA000` vs `0xB000`),
-  - `0x0A` Member List (`12 + count * 264`B: `[oid, total, count]` + `{handle[16], user_id, 0xF0, profile[240]}`),
-  - `0x0B` List Rooms (`12 + count * 36`B: `[chan_oid, total, count]` + `{name[16], cur, flags, stat, max, room_oid}`),
+  - `0x0D` Start/End Game Session (`4`B `[param]`: `1` = launch match; `0xF7E00001` / `0` = post-game lobby return -> `8`B `[0x0D, 0]`).
+- **Sent Directly with `hdr.cmd == req.cmd` (`corr_id = 1` on non-final pages, `corr_id = 0` on final page)**:
+  - `0x09` Get Attr (`12`B `[oid, fourcc, val_be]`, preserving `0xA000` Room vs `0xB000` Channel/OID scope; supports `"USER"` & `"MAXI"` on both `GameRoom` OIDs and `AreaChannel` OIDs including `"obmft"` Server Select),
+  - `0x0A` Member List (`12 + count * 264`B: `[oid, total, count]` + `{handle[16], user_id, 0xF0, profile[240]}`, paginated `<= 3` entries/packet),
+  - `0x0B` List Rooms (`12 + count * 36`B: `[chan_oid, total, count]` + `{name[16], cur, flags, stat, max, room_oid}`, up to `30` rooms/area paginated `<= 25` entries/packet),
   - `0x14` RTT Ping Echo (`flags=0x2000`, echoes `corr_id` and `64`B payload),
   - `0x25` Find User (`32`B: `{handle[16], status, user_id, chan_oid, room_oid}`),
   - `0x43` Load Profile (`252`B: `[user_id, 0, 0xF0, profile[240]]`),

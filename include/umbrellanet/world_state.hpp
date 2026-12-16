@@ -105,6 +105,17 @@ struct WebSessionTicket {
     std::uint64_t created_ms = 0;
 };
 
+struct MatchClearRecord {
+    GameTitle game = GameTitle::File1;
+    std::string gamesess;
+    std::uint8_t scenario_id = 0;
+    std::uint8_t difficulty = 0;
+    std::uint32_t clear_time_frames = 0;
+    std::uint32_t result_points = 0;
+    std::vector<std::string> players;
+    std::uint64_t recorded_ms = 0;
+};
+
 // Outbound mcsls delivery callbacks registered by SnapService and JpRelayService.
 struct McslsSinkCallbacks {
     // Deliver a raw outer JP TCP mcsls frame ([u8 wire_len][u8 tag_slot][...]) to a JP TCP relay connection.
@@ -193,6 +204,12 @@ public:
     bool destroy_room(std::uint32_t room_oid);
 
     std::uint32_t start_match(std::uint32_t room_oid);
+    static void apply_snap_stat_to_room(GameRoom& room, std::uint32_t stat_val);
+
+    std::uint32_t count_players_in_plaza(GameTitle game, std::uint16_t plaza_id) const;
+    void record_match_result(MatchClearRecord rec);
+    const std::vector<MatchClearRecord>& recent_results(GameTitle game) const noexcept;
+    std::string render_database_html(GameTitle game, std::string_view fallback_html) const;
 
     // Cross-region mcsls frame routing & JP<->SNAP header translation.
     void route_from_snap_mcsls(std::uint32_t room_oid,
@@ -226,6 +243,8 @@ private:
     std::vector<PlazaDefinition> f2_plazas_;
     std::map<std::uint32_t, AreaChannel> channels_;
     std::map<std::uint32_t, GameRoom> rooms_;
+    std::vector<MatchClearRecord> f1_results_;
+    std::vector<MatchClearRecord> f2_results_;
 
     McslsSinkCallbacks sinks_;
 };

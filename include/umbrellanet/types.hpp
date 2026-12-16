@@ -65,8 +65,21 @@ struct ServerOptions {
         "<BODY><LF=1><SIZE=3><COLOR=3><CENTER>UmbrellaNet - Outbreak File #2<BR>"
         "<SIZE=2><COLOR=2>US / PAL SNAP & JP Cross-Region Server Online.<END>";
     std::string f1_database =
-        "<BODY><LF=1><SIZE=3><COLOR=3><CENTER>UmbrellaNet Database<BR>"
-        "<SIZE=2><COLOR=2>Outbreak File #1 US & JP Cross-Region Server.<END>";
+        "<HTML><HEAD><TITLE>UmbrellaNet Database</TITLE></HEAD>"
+        "<!--<GAME-STYLE>\"BACK=ON:mmbb://BACK_TO_MENU\"</GAME-STYLE>-->"
+        "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66CCFF\"><CENTER>"
+        "<H3>UMBRELLANET SURVIVOR DATABASE</H3>"
+        "<P>Resident Evil Outbreak (US SNAP &amp; JP Cross-Region)</P>"
+        "<P><A HREF=\"mmbb://BACK_TO_MENU\">Return to Lobby</A></P>"
+        "</CENTER></BODY></HTML>";
+    std::string f2_database =
+        "<HTML><HEAD><TITLE>UmbrellaNet File #2 Database</TITLE></HEAD>"
+        "<!--<GAME-STYLE>\"BACK=ON:mmbb://BACK_TO_MENU\"</GAME-STYLE>-->"
+        "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66CCFF\"><CENTER>"
+        "<H3>UMBRELLANET FILE #2 DATABASE</H3>"
+        "<P>Resident Evil Outbreak File #2 (US / PAL SNAP &amp; JP Cross-Region)</P>"
+        "<P><A HREF=\"mmbb://BACK_TO_MENU\">Return to Lobby</A></P>"
+        "</CENTER></BODY></HTML>";
     std::string f1_motd = "<BODY><CENTER>Welcome to UmbrellaNet (Outbreak File 1)<END>";
     std::string f2_motd = "<BODY><CENTER>Welcome to UmbrellaNet (Outbreak File #2)<END>";
 };
