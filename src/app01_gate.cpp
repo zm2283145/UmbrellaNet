@@ -7,6 +7,13 @@
 
 namespace umbrellanet {
 
+namespace {
+// SLUS_207.65 app01 state 1 (0x001F6284..0x001F6318) checks Ave_TcpStat(sock) == 4 (ESTABLISHED)
+// BEFORE draining the TCP receive buffer. Keep the socket ESTABLISHED after sending (0x02, 0x10, 0x04..0x07)
+// so the PS2 reads the reply and closes from its side (~17 ms later); 5000 ms cleans up stalled peers.
+constexpr std::uint64_t kClientCloseGraceMs = 5000u;
+}  // namespace
+
 App01Gate::App01Gate(const ServerOptions& opts, WorldState& world, LogCallback log)
     : opts_(opts), world_(world), log_(std::move(log)) {}
 
@@ -25,6 +32,18 @@ void App01Gate::poll(int timeout_ms) {
     h.on_data = [this](std::uint32_t cid, std::span<const std::uint8_t> b) { on_data(cid, b); };
     h.on_disconnect = [this](std::uint32_t cid) { on_disconnect(cid); };
     tcp_.poll(timeout_ms, h);
+
+    const std::uint64_t now = steady_millis();
+    std::vector<std::uint32_t> expired;
+    for (auto& [cid, sess] : sessions_) {
+        if (sess.close_at_ms != 0 && now >= sess.close_at_ms) {
+            sess.close_at_ms = 0;
+            expired.push_back(cid);
+        }
+    }
+    for (std::uint32_t cid : expired) {
+        tcp_.close_after_write(cid);
+    }
 }
 
 void App01Gate::on_connect(std::uint32_t conn_id, std::uint32_t peer_ip) {
@@ -174,10 +193,12 @@ void App01Gate::handle_packet(ClientSession& sess,
     }
 
     // 3. (0x10, 0x04..0x07) Graceful Session Close
+    // Let the client close first after reading (0x02, 0x10, 0x04) so SLUS_207.65 /
+    // PCSX2 DEV9 does not observe TCP FIN before processing the reply (ERR:D907).
     if (major == 0x10u && minor >= 0x04u && minor <= 0x07u) {
         if (pkt_type == 0x01u) {
             send_packet(sess, 0x02u, 0x10u, minor, seq, 0, {});
-            tcp_.close_after_write(sess.conn_id);
+            sess.close_at_ms = steady_millis() + kClientCloseGraceMs;
         }
         return;
     }

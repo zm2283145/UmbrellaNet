@@ -63,7 +63,7 @@ Each encrypted string/data `blob` inside `body` has layout `[u16_be (N + 2)][u16
    - `(0x61, 0x01)` `[u32_be 0][blob("01/TOP_INFOR.HTM")]` -> Reply `[0x01][u32_be 0][blob(path)][u32_be size]` (or `[0x00]` if none), followed by `(0x61, 0x02)` chunk reads `[blob(path)][u32_be off][u16_be max]` -> `[blob(path)][u32_be off][blob(chunk)]` using `<BODY>...<END>` markup.
    - `(0x64, 0x01)` (`0`B) -> Reply `[u16_be 0]` (use built-in EULA).
    - `(0x62, 0x01)` `[blob("")]` -> Reply `[u8 0]`.
-   - `(0x10, 0x04)` (`0`B) -> Reply `(0x10, 0x04)` (`0`B), closing TCP and advancing client to `snap01:9090`.
+   - `(0x10, 0x04)` (`0`B) -> Reply `(0x10, 0x04)` (`0`B) **and keep TCP `ESTABLISHED` so the PS2 closes first** (see `ERR:D907` rule below), advancing client to `snap01:9090`.
 3. **File 2 (`game_no == 4`, US & PAL) Client Queries**:
    - `(0x61, 0x10)` (`0`B) -> Reply `[u16_be snap_port_or_0][blob(regweb_or_empty)][blob(snap_host_or_empty)]`.
    - `(0x62, 0x10)` (`0`B) -> Reply `68` zero bytes (`17 * u32_be` default tuning).
@@ -76,7 +76,10 @@ Each encrypted string/data `blob` inside `body` has layout `[u16_be (N + 2)][u16
      - `(0x65, 0x02)` `[u32_be rev][blob(cat_name)]` -> `[0x01][u32_be 0][u32_be 1]`.
      - `(0x65, 0x04)` `[u16_be off][u16_be max][blob(cat_name)]` -> `[u16_be total][u16_be off][u8 count]` + `{blob snap_prefix, blob plaza_name, u8 rules[8], blob desc, u16_be flags, u16_be max_players, u32_be attr}`.
      - `(0x65, 0x10)` `[u8 count][count * blob(snap_prefix)][blob(cat_name)]` -> `[u8 count][count * u16_be players][blob(cat_name)]`.
-   - `(0x10, 0x04)` (`0`B) -> Reply `(0x10, 0x04)` (`0`B) (do **not** send `(0x10, 0x06)`).
+   - `(0x10, 0x04)` (`0`B) -> Reply `(0x10, 0x04)` (`0`B) without immediate server `FIN` (and do **not** send `(0x10, 0x06)`).
+
+### Client-First TCP Close Rule (`Ave_TcpStat == 4` / `ERR:D907`)
+In `SLUS_207.65` `app01` state 1 (`0x001F6284`: `jal Ave_TcpStat`, `0x001F62EC`: `beq v1, 4`), every VBlank poll checks `Ave_TcpStat(sock) == 4` (`ESTABLISHED`) **before** calling `0x001F3CF0` to read queued TCP bytes. If the server sends `(0x02, 0x10, 0x04..0x07)` and immediately sends a TCP `FIN`, `SNAVETCP.IRX` transitions `Ave_TcpStat` to `CLOSE_WAIT` (`!= 4`) before the next VBlank poll reads `(0x02, 0x10, 0x04)`, taking `0x001F62F4..0x001F6318` (`err = 7`, `state = 7` -> `NETWK.BIN` `0x00584330` `"ERR:D907"`). Keeping the TCP socket open for a grace window (`5000 ms` fallback) allows the PS2 to read `(0x02, 0x10, 0x04)`, advance state `1 -> 2` (`0x001F64A0`), and call `Ave_TcpClose` + `Ave_TcpDelete` (`0x001F6640`) cleanly on the following frame (~17 ms).
 
 ## 5. `kkClient Ver 2.1` SNAP UDP Protocol (`:9090`)
 

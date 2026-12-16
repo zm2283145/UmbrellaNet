@@ -29,6 +29,7 @@ private:
         std::uint8_t server_seq = 1;
         std::uint8_t game_no = 1;  // 1 = File 1 (SLUS-20765), 4 = File 2 (SLUS-20984 / SLES-53319)
         bool salt_completed = false;
+        std::uint64_t close_at_ms = 0;
         std::vector<std::uint8_t> rx_buf;
     };
 

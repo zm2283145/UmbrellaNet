@@ -130,6 +130,33 @@ public:
         return out;
     }
 
+    // Returns true if the socket remains ESTABLISHED (no server FIN/EOF) across wait_ms.
+    bool stays_established_without_fin(int wait_ms) {
+#ifdef _WIN32
+        WSAPOLLFD pfd{};
+        pfd.fd = static_cast<SOCKET>(sock_);
+        pfd.events = POLLRDNORM;
+        const int pr = ::WSAPoll(&pfd, 1, wait_ms);
+        if (pr == 0) return true;  // Timed out with no FIN and no unexpected bytes -> still ESTABLISHED
+        if (pr < 0) return false;
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return false;
+        char peek_byte = 0;
+        const int n = ::recv(static_cast<SOCKET>(sock_), &peek_byte, 1, MSG_PEEK);
+        return n > 0;
+#else
+        struct pollfd pfd {};
+        pfd.fd = static_cast<int>(sock_);
+        pfd.events = POLLIN;
+        const int pr = ::poll(&pfd, 1, wait_ms);
+        if (pr == 0) return true;
+        if (pr < 0) return false;
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return false;
+        char peek_byte = 0;
+        const ssize_t n = ::recv(static_cast<int>(sock_), &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        return n > 0;
+#endif
+    }
+
 private:
     std::intptr_t sock_ = -1;
 };
@@ -257,11 +284,16 @@ void test_app01_f1_and_f2_walkthrough(std::uint16_t app01_port) {
         const auto ib = cli.recv_exact(read_u16_be(ih.data()));
         REQUIRE(ib[0] == 0x01u);  // exists = 1
 
-        // 5. Graceful close (0x10, 0x04)
+        // 5. Graceful close (0x10, 0x04) — regression check for ERR:D907 (SLUS_207.65 0x001F6284..0x001F6318):
+        // Server MUST send (0x02, 0x10, 0x04) WITHOUT immediately sending TCP FIN so Ave_TcpStat stays 4 (ESTABLISHED)
+        // until the PS2 reads the reply and closes the socket from the client side.
         const std::uint8_t close_req[8] = {0, 0, 0x01, 0x10, 0x04, 11u, 0, 0xFF};
         cli.send_all(close_req);
         const auto ch = cli.recv_exact(8);
         REQUIRE(ch[2] == 0x02u && ch[3] == 0x10u && ch[4] == 0x04u);
+        REQUIRE(cli.stays_established_without_fin(150));
+        cli.close();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
     // --- US File 2 (SLUS-20984): Dynamic PlazaTable (0x65, 0x01..0x10) ---
@@ -321,7 +353,10 @@ void test_app01_f1_and_f2_walkthrough(std::uint16_t app01_port) {
 
         const std::uint8_t close_req[8] = {0, 0, 0x01, 0x10, 0x04, 22u, 0, 0xFF};
         cli.send_all(close_req);
-        (void)cli.recv_exact(8);
+        const auto ch2 = cli.recv_exact(8);
+        REQUIRE(ch2[2] == 0x02u && ch2[3] == 0x10u && ch2[4] == 0x04u);
+        REQUIRE(cli.stays_established_without_fin(100));
+        cli.close();
     }
 }
 
