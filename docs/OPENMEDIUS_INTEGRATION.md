@@ -102,13 +102,21 @@ if (public_ipv4) {
 // 3. Inside the main server loop (alongside `if (uya_dme) uya_dme->poll(0);`):
 outbreak_host.poll(0);
 
-// 4. Query live counts/sessions for online_web_players / online_web_admin:
+// 4. Query live counts/sessions + in-game NETAQ telemetry for online_web_players / online_web_admin:
 const auto snap = outbreak_host.snapshot();
 // snap.reobf1.online_players, snap.reobf1.active_matches,
 // snap.reobf2.online_players, snap.reobf2.active_matches
+// Every RoomMemberSummary & PlayerSessionView also exposes `.telemetry` (LivePlayerTelemetry):
+//   character_name, room_id, pos_x/y/z, hp/max_hp, condition ("Fine"/"Caution"/"Danger"/"Down"/"Dead"/"Zombie"),
+//   bleeding, poisoned, virus_stage / virus_min_pct..virus_max_pct, equipped_weapon, equipped_ammo, items[]
 ```
 
-Alternatively, `outbreak_host.start_background(&unet_err)` runs its own `std::jthread` poll loop and stops cleanly in `stop()` / destructor.
+Alternatively, `outbreak_host.start_background(&unet_err)` runs its own background poll loop and stops cleanly in `stop()` / destructor.
+
+### Standalone Web Admin & Live Telemetry Console (`/admin`)
+When running standalone (`umbrellanet_server`, optionally with `--admin-token <secret>`), open `http://<server_ip>:<http_port>/admin` in any browser for a zero-dependency dark-themed command console backed by `/api/status` and `/api/admin/*`:
+- Live auto-refreshing survivor telemetry cards (Character, Scenario, Room ID, 3D coords, RE vitality bar & exact HP, Bleed/Poison/Dying/Zombie badges, T-Virus gauge, Equipped Weapon + Ammo, and 4+4 Inventory slots) passively decoded from relayed `mcsls` (`NETAQ`) packets without mutating a single relayed byte.
+- Moderation actions: kick active player sessions, force-close/reset stuck rooms, create/reset-password/ban/unban/delete accounts, live-edit File 1 & File 2 `TOP_INFOR.HTM` MOTDs, and inspect/clear `DATABASE.HTM` rankings.
 
 ## 5. DNS Hostnames Required for PS2 / PCSX2
 

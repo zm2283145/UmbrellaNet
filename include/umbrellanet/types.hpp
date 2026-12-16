@@ -53,6 +53,9 @@ struct ServerOptions {
     bool auto_register_on_login = true;
     bool verbose_wire_log = false;
 
+    // Optional Bearer / query token protecting /api/admin/* and /admin actions (empty = open on local/LAN).
+    std::string admin_token;
+
     // Optional external account store hook (e.g. OpenMedius PostgreSQL AccountStore).
     // Returns true if registration/authentication is allowed.
     using AccountDbCallback = std::function<bool(std::string_view username, std::string_view password, bool is_register)>;
@@ -95,6 +98,53 @@ struct BoundPorts {
     std::uint16_t dns_udp_port = 0;
 };
 
+struct InventorySlotTelemetry {
+    std::uint8_t slot_index = 0;     // 1..255 in D_003967D0
+    std::int32_t item_id = -1;       // ItemId (0x00..0x1C8+) when known, -1 if unseeded ground pickup
+    std::string item_name;           // e.g. "Kevin's .45 Auto", "Handgun", "First Aid Spray", or "Slot #12"
+    std::int16_t count = -1;         // Remaining ammo / stack count when known (-1 if unknown)
+    std::int16_t uses_observed = 0;  // Shots / uses observed over Channel 5 op 0
+    bool equipped = false;
+    bool is_pack_slot = false;       // true = Yoko knapsack / special slot
+};
+
+struct LivePlayerTelemetry {
+    bool active = false;             // True once in-game NETAQ packets have been decoded for this member
+    std::uint8_t slot_index = 0;     // 0..3 (mcsls_w.me)
+    std::int16_t character_id = -1;  // 0=Kevin..7=Cindy
+    std::uint8_t costume = 0;
+    std::uint8_t npc_model = 0;      // 0 = main character, >0 = NPC skin (model + 1)
+    std::string character_name;      // e.g. "Kevin Ryman", "Yoko Suzuki", "NPC #12"
+    std::uint16_t room_id = 0;       // Current scenario room ID (unk1E2)
+    float pos_x = 0.0f;
+    float pos_y = 0.0f;
+    float pos_z = 0.0f;
+    std::int16_t yaw = 0;
+    std::int16_t hp = 0;
+    std::int16_t max_hp = 0;
+    std::uint32_t status_flags = 0;  // 0x1 bleed, 0x2 poison, 0x8|0x10 dying, 0x20 dead, 0x120 down
+    std::string condition = "Unknown";
+    bool bleeding = false;
+    bool poisoned = false;
+    bool dying = false;
+    bool down = false;
+    bool dead = false;
+    bool zombified = false;
+    std::uint8_t virus_stage = 0;    // 0 (<50%), 1 (50-79%), 2 (80-89%), 3 (>=90%)
+    std::uint8_t virus_min_pct = 0;
+    std::uint8_t virus_max_pct = 49;
+    std::uint8_t action = 0;         // act[0] (2 = aiming/firing)
+    std::uint8_t hand_slot = 0;      // ItemSlot index in hand (0 or 0xFF = unarmed)
+    std::int32_t equipped_item_id = -1;
+    std::string equipped_weapon = "Unarmed";
+    std::int16_t equipped_ammo = -1;
+    std::vector<std::uint8_t> inventory_slots;  // 4 main slots
+    std::vector<std::uint8_t> pack_slots;       // 4 knapsack / special slots
+    std::vector<InventorySlotTelemetry> items;
+    std::uint64_t packets_decoded = 0;
+    std::uint64_t last_update_s = 0;
+};
+
 struct PlayerSessionView {
     std::uint32_t user_id = 0;
     std::string username;
@@ -111,6 +161,7 @@ struct PlayerSessionView {
     std::uint32_t peer_ip = 0;
     std::uint64_t connected_s = 0;
     bool in_game = false;
+    LivePlayerTelemetry telemetry;
 };
 
 struct RoomMemberSummary {
@@ -123,6 +174,7 @@ struct RoomMemberSummary {
     std::int16_t character_kind = 0;
     bool is_host = false;
     bool in_game_connected = false;
+    LivePlayerTelemetry telemetry;
 };
 
 struct RoomSummaryView {
@@ -147,6 +199,8 @@ struct RoomSummaryView {
     bool infinity = false;
     bool in_game = false;
     std::uint64_t age_s = 0;
+    std::uint16_t rng_seed = 0;
+    std::uint64_t mcsls_packets = 0;
     std::vector<RoomMemberSummary> members;
 };
 

@@ -18,10 +18,137 @@ std::string json_escape(std::string_view s) {
         case '\n': out.append("\\n"); break;
         case '\r': out.append("\\r"); break;
         case '\t': out.append("\\t"); break;
-        default: out.push_back(c); break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20u) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
+                out.append(buf);
+            } else {
+                out.push_back(c);
+            }
+            break;
         }
     }
     return out;
+}
+
+const char* region_label(ClientRegion r) noexcept {
+    switch (r) {
+    case ClientRegion::NtscU: return "NTSC-U";
+    case ClientRegion::Pal: return "PAL";
+    case ClientRegion::NtscJ: return "NTSC-J";
+    }
+    return "NTSC-U";
+}
+
+const char* transport_label(TransportKind t) noexcept {
+    return t == TransportKind::SnapUdp ? "SNAP-UDP" : "JP-TCP";
+}
+
+// Minimal, zero-dependency JSON field extractors for /api/admin/* payloads.
+std::optional<std::string> json_extract_string(std::string_view json, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    std::size_t pos = json.find(needle);
+    if (pos == std::string_view::npos) return std::nullopt;
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string_view::npos) return std::nullopt;
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    if (pos >= json.size() || json[pos] != '"') return std::nullopt;
+    ++pos;
+    std::string out;
+    while (pos < json.size()) {
+        const char c = json[pos++];
+        if (c == '"') return out;
+        if (c == '\\' && pos < json.size()) {
+            const char e = json[pos++];
+            switch (e) {
+            case '"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            default: out.push_back(e); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint32_t> json_extract_u32(std::string_view json, std::string_view key) {
+    if (auto sv = json_extract_string(json, key)) {
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(sv->c_str(), &end, 10);
+        if (end && *end == '\0') return static_cast<std::uint32_t>(v);
+    }
+    const std::string needle = "\"" + std::string(key) + "\"";
+    std::size_t pos = json.find(needle);
+    if (pos == std::string_view::npos) return std::nullopt;
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string_view::npos) return std::nullopt;
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    if (pos >= json.size() || json[pos] < '0' || json[pos] > '9') return std::nullopt;
+    std::uint64_t val = 0;
+    while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
+        val = val * 10u + static_cast<unsigned>(json[pos] - '0');
+        if (val > 0xFFFFFFFFull) return std::nullopt;
+        ++pos;
+    }
+    return static_cast<std::uint32_t>(val);
+}
+
+void write_telemetry_json(std::ostringstream& oss, const LivePlayerTelemetry& t) {
+    oss << "{"
+        << "\"active\":" << (t.active ? "true" : "false") << ","
+        << "\"slot_index\":" << static_cast<unsigned>(t.slot_index) << ","
+        << "\"character_id\":" << t.character_id << ","
+        << "\"costume\":" << static_cast<unsigned>(t.costume) << ","
+        << "\"npc_model\":" << static_cast<unsigned>(t.npc_model) << ","
+        << "\"character_name\":\"" << json_escape(t.character_name) << "\","
+        << "\"room_id\":" << t.room_id << ","
+        << "\"pos_x\":" << t.pos_x << ","
+        << "\"pos_y\":" << t.pos_y << ","
+        << "\"pos_z\":" << t.pos_z << ","
+        << "\"yaw\":" << t.yaw << ","
+        << "\"hp\":" << t.hp << ","
+        << "\"max_hp\":" << t.max_hp << ","
+        << "\"status_flags\":" << t.status_flags << ","
+        << "\"condition\":\"" << json_escape(t.condition) << "\","
+        << "\"bleeding\":" << (t.bleeding ? "true" : "false") << ","
+        << "\"poisoned\":" << (t.poisoned ? "true" : "false") << ","
+        << "\"dying\":" << (t.dying ? "true" : "false") << ","
+        << "\"down\":" << (t.down ? "true" : "false") << ","
+        << "\"dead\":" << (t.dead ? "true" : "false") << ","
+        << "\"zombified\":" << (t.zombified ? "true" : "false") << ","
+        << "\"virus_stage\":" << static_cast<unsigned>(t.virus_stage) << ","
+        << "\"virus_min_pct\":" << static_cast<unsigned>(t.virus_min_pct) << ","
+        << "\"virus_max_pct\":" << static_cast<unsigned>(t.virus_max_pct) << ","
+        << "\"action\":" << static_cast<unsigned>(t.action) << ","
+        << "\"hand_slot\":" << static_cast<unsigned>(t.hand_slot) << ","
+        << "\"equipped_item_id\":" << t.equipped_item_id << ","
+        << "\"equipped_weapon\":\"" << json_escape(t.equipped_weapon) << "\","
+        << "\"equipped_ammo\":" << t.equipped_ammo << ","
+        << "\"packets_decoded\":" << t.packets_decoded << ","
+        << "\"last_update_s\":" << t.last_update_s << ","
+        << "\"items\":[";
+    for (std::size_t i = 0; i < t.items.size(); ++i) {
+        if (i > 0) oss << ",";
+        const auto& it = t.items[i];
+        oss << "{"
+            << "\"slot_index\":" << static_cast<unsigned>(it.slot_index) << ","
+            << "\"item_id\":" << it.item_id << ","
+            << "\"item_name\":\"" << json_escape(it.item_name) << "\","
+            << "\"count\":" << it.count << ","
+            << "\"uses_observed\":" << it.uses_observed << ","
+            << "\"equipped\":" << (it.equipped ? "true" : "false") << ","
+            << "\"is_pack_slot\":" << (it.is_pack_slot ? "true" : "false")
+            << "}";
+    }
+    oss << "]}";
 }
 
 }  // namespace
@@ -110,8 +237,15 @@ bool UmbrellaNetServer::start(std::string* error) {
         ports_.f2_gs_tcp_port = jp_f2_->gs_port();
     }
 
-    // 4. Unified HTTP Portal (regweb + JP CRS-*.jsp + /api/status)
-    http_ = std::make_unique<HttpPortal>(opts_, world_, [this]() { return status_json_locked(); }, log_);
+    // 4. Unified HTTP Portal (regweb + JP CRS-*.jsp + /admin + /api/admin/* + /api/status)
+    http_ = std::make_unique<HttpPortal>(
+        opts_,
+        world_,
+        [this]() { return status_json_locked(); },
+        log_,
+        [this](std::string_view method, std::string_view path, std::string_view query, std::string_view body) {
+            return handle_admin_api_locked(method, path, query, body);
+        });
     http_->set_lbs_ports(ports_.f1_lbs_tcp_port, ports_.f2_lbs_tcp_port);
     if (!http_->start(*bind_ip, opts_.http_port, error)) {
         http_.reset();
@@ -154,6 +288,7 @@ bool UmbrellaNetServer::start(std::string* error) {
     if (log_) {
         log_("[umbrellanet] listening public_ip=" + opts_.public_ip +
              " http=:" + std::to_string(ports_.http_port) +
+             " admin=http://" + opts_.public_ip + ":" + std::to_string(ports_.http_port) + "/admin" +
              " app01=:" + std::to_string(ports_.app01_tcp_port) +
              " snap-udp=:" + std::to_string(ports_.snap_udp_port) +
              " f1(lbs=:" + std::to_string(ports_.f1_lbs_tcp_port) + ",gs=:" + std::to_string(ports_.f1_gs_tcp_port) + ")" +
@@ -236,6 +371,58 @@ void UmbrellaNetServer::set_top_infor(std::string f1, std::string f2) {
     if (!f2.empty()) opts_.f2_top_infor = std::move(f2);
 }
 
+bool UmbrellaNetServer::kick_player(std::uint32_t user_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return kick_player_locked(user_id);
+}
+
+bool UmbrellaNetServer::kick_player_locked(std::uint32_t user_id) {
+    bool any = false;
+    if (snap_ && snap_->kick_user(user_id)) any = true;
+    if (jp_f1_ && jp_f1_->kick_user(user_id)) any = true;
+    if (jp_f2_ && jp_f2_->kick_user(user_id)) any = true;
+    return any;
+}
+
+bool UmbrellaNetServer::close_room(std::uint32_t room_oid) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return close_room_locked(room_oid);
+}
+
+bool UmbrellaNetServer::close_room_locked(std::uint32_t room_oid) {
+    if (!world_.find_room_by_oid(room_oid)) return false;
+    if (snap_) snap_->on_room_force_closed(room_oid);
+    if (jp_f1_) jp_f1_->on_room_force_closed(room_oid);
+    if (jp_f2_) jp_f2_->on_room_force_closed(room_oid);
+    return world_.destroy_room(room_oid);
+}
+
+bool UmbrellaNetServer::set_account_banned(std::uint32_t user_id, bool banned) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!world_.set_account_banned(user_id, banned)) return false;
+    if (banned) (void)kick_player_locked(user_id);
+    return true;
+}
+
+bool UmbrellaNetServer::delete_account(std::uint32_t user_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    (void)kick_player_locked(user_id);
+    return world_.delete_account(user_id);
+}
+
+void UmbrellaNetServer::clear_rankings(std::optional<GameTitle> game) {
+    std::lock_guard<std::mutex> lk(mu_);
+    world_.clear_match_results(game);
+}
+
+bool UmbrellaNetServer::seed_room_item_slot(std::uint32_t room_oid,
+                                            std::uint8_t slot_index,
+                                            std::uint16_t item_id,
+                                            std::int16_t count) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return world_.seed_room_item_slot(room_oid, slot_index, item_id, count);
+}
+
 ServerSnapshot UmbrellaNetServer::snapshot() const {
     std::lock_guard<std::mutex> lk(mu_);
     return snapshot_locked();
@@ -286,6 +473,7 @@ ServerSnapshot UmbrellaNetServer::snapshot_locked() const {
             auto jp_pl = jp->active_players();
             out.players.insert(out.players.end(), jp_pl.begin(), jp_pl.end());
         }
+        const std::uint64_t now_ms = steady_millis();
         for (auto& pv : out.players) {
             const GameRoom* rm = pv.room_oid ? world_.find_room_by_oid(pv.room_oid) : nullptr;
             const AreaChannel* ch = pv.channel_oid ? world_.find_channel_by_oid(pv.channel_oid) : nullptr;
@@ -316,11 +504,24 @@ ServerSnapshot UmbrellaNetServer::snapshot_locked() const {
                 pv.room_name = rm->name;
                 pv.scenario_name = scenario_name_for(title, rm->scenario_id);
                 pv.in_game = pv.in_game || (rm->jp_status == 4u) || ((rm->room_stat & 0x40000000u) != 0u);
+                for (const auto& m : rm->members) {
+                    if (m.user_id == pv.user_id) {
+                        pv.telemetry = m.telemetry;
+                        if (pv.telemetry.character_name.empty()) {
+                            pv.telemetry.character_name =
+                                WorldState::character_name(pv.telemetry.character_id, pv.telemetry.npc_model);
+                        }
+                        pv.telemetry.last_update_s =
+                            (m.last_telemetry_ms > 0 && now_ms > m.last_telemetry_ms)
+                                ? ((now_ms - m.last_telemetry_ms) / 1000u)
+                                : 0u;
+                        break;
+                    }
+                }
             }
         }
         out.online_players = out.players.size();
 
-        const std::uint64_t now_ms = steady_millis();
         for (const auto& p : world_.plazas(title)) {
             for (std::uint16_t a = 1; a <= p.area_count; ++a) {
                 const AreaChannel* ch = world_.find_channel_by_plaza_area(title, p.plaza_id, a);
@@ -350,6 +551,8 @@ ServerSnapshot UmbrellaNetServer::snapshot_locked() const {
                     rv.infinity = (rm->infinity != 0);
                     rv.in_game = (rm->jp_status == 4u) || ((rm->room_stat & 0x40000000u) != 0u);
                     rv.age_s = (now_ms > rm->created_ms && rm->created_ms > 0) ? ((now_ms - rm->created_ms) / 1000u) : 0u;
+                    rv.rng_seed = rm->rng_seed;
+                    rv.mcsls_packets = rm->mcsls_packets;
                     for (std::size_t mi = 0; mi < rm->members.size(); ++mi) {
                         const auto& m = rm->members[mi];
                         const AccountRecord* acc = world_.find_account_by_id(m.user_id);
@@ -375,6 +578,24 @@ ServerSnapshot UmbrellaNetServer::snapshot_locked() const {
                             ms.character_kind = static_cast<std::int16_t>(
                                 static_cast<std::uint16_t>(m.profile[0xCA]) |
                                 (static_cast<std::uint16_t>(m.profile[0xCB]) << 8));
+                        }
+                        ms.telemetry = m.telemetry;
+                        if (ms.telemetry.character_id < 0 && ms.character_kind == 0 && ms.character_id >= 0) {
+                            ms.telemetry.character_id = ms.character_id;
+                        }
+                        if (ms.telemetry.character_name.empty()) {
+                            ms.telemetry.character_name =
+                                WorldState::character_name(ms.telemetry.character_id, ms.telemetry.npc_model);
+                        }
+                        if (ms.telemetry.max_hp <= 0) {
+                            ms.telemetry.max_hp = WorldState::character_default_max_hp(ms.telemetry.character_id);
+                        }
+                        ms.telemetry.last_update_s =
+                            (m.last_telemetry_ms > 0 && now_ms > m.last_telemetry_ms)
+                                ? ((now_ms - m.last_telemetry_ms) / 1000u)
+                                : 0u;
+                        if (ms.telemetry.character_id >= 0 && ms.character_id < 0) {
+                            ms.character_id = ms.telemetry.character_id;
                         }
                         if (ms.is_host) {
                             rv.host_region = m.region;
@@ -402,6 +623,85 @@ std::string UmbrellaNetServer::status_json() const {
 
 std::string UmbrellaNetServer::status_json_locked() const {
     const ServerSnapshot s = snapshot_locked();
+    auto write_mod = [](std::ostringstream& oss, const GameModuleSnapshot& mod) {
+        oss << "{"
+            << "\"enabled\":" << (mod.enabled ? "true" : "false") << ","
+            << "\"online_players\":" << mod.online_players << ","
+            << "\"open_rooms\":" << mod.open_rooms << ","
+            << "\"active_matches\":" << mod.active_matches << ","
+            << "\"players\":[";
+        for (std::size_t i = 0; i < mod.players.size(); ++i) {
+            if (i > 0) oss << ",";
+            const auto& p = mod.players[i];
+            oss << "{"
+                << "\"user_id\":" << p.user_id << ","
+                << "\"username\":\"" << json_escape(p.username) << "\","
+                << "\"nickname\":\"" << json_escape(p.nickname) << "\","
+                << "\"jp_handle_id\":\"" << json_escape(p.jp_handle_id) << "\","
+                << "\"region\":\"" << region_label(p.region) << "\","
+                << "\"transport\":\"" << transport_label(p.transport) << "\","
+                << "\"channel_oid\":" << p.channel_oid << ","
+                << "\"room_oid\":" << p.room_oid << ","
+                << "\"channel_name\":\"" << json_escape(p.channel_name) << "\","
+                << "\"room_name\":\"" << json_escape(p.room_name) << "\","
+                << "\"scenario_name\":\"" << json_escape(p.scenario_name) << "\","
+                << "\"peer_ip\":\"" << (p.peer_ip ? format_ipv4(p.peer_ip) : "") << "\","
+                << "\"connected_s\":" << p.connected_s << ","
+                << "\"in_game\":" << (p.in_game ? "true" : "false") << ","
+                << "\"telemetry\":";
+            write_telemetry_json(oss, p.telemetry);
+            oss << "}";
+        }
+        oss << "],\"rooms\":[";
+        for (std::size_t i = 0; i < mod.rooms.size(); ++i) {
+            if (i > 0) oss << ",";
+            const auto& r = mod.rooms[i];
+            oss << "{"
+                << "\"room_oid\":" << r.room_oid << ","
+                << "\"plaza_id\":" << r.plaza_id << ","
+                << "\"area_id\":" << r.area_id << ","
+                << "\"slot_id\":" << r.slot_id << ","
+                << "\"name\":\"" << json_escape(r.name) << "\","
+                << "\"town_name\":\"" << json_escape(r.town_name) << "\","
+                << "\"area_name\":\"" << json_escape(r.area_name) << "\","
+                << "\"scenario_name\":\"" << json_escape(r.scenario_name) << "\","
+                << "\"host_region\":\"" << region_label(r.host_region) << "\","
+                << "\"host_name\":\"" << json_escape(r.host_name) << "\","
+                << "\"cur_players\":" << r.cur_players << ","
+                << "\"max_players\":" << r.max_players << ","
+                << "\"scenario_id\":" << r.scenario_id << ","
+                << "\"difficulty\":" << static_cast<unsigned>(r.difficulty) << ","
+                << "\"has_password\":" << (r.has_password ? "true" : "false") << ","
+                << "\"friendly_fire\":" << (r.friendly_fire ? "true" : "false") << ","
+                << "\"nightmare\":" << (r.nightmare ? "true" : "false") << ","
+                << "\"infinity\":" << (r.infinity ? "true" : "false") << ","
+                << "\"in_game\":" << (r.in_game ? "true" : "false") << ","
+                << "\"age_s\":" << r.age_s << ","
+                << "\"rng_seed\":" << r.rng_seed << ","
+                << "\"mcsls_packets\":" << r.mcsls_packets << ","
+                << "\"members\":[";
+            for (std::size_t j = 0; j < r.members.size(); ++j) {
+                if (j > 0) oss << ",";
+                const auto& m = r.members[j];
+                oss << "{"
+                    << "\"user_id\":" << m.user_id << ","
+                    << "\"username\":\"" << json_escape(m.username) << "\","
+                    << "\"nickname\":\"" << json_escape(m.nickname) << "\","
+                    << "\"region\":\"" << region_label(m.region) << "\","
+                    << "\"transport\":\"" << transport_label(m.transport) << "\","
+                    << "\"character_id\":" << m.character_id << ","
+                    << "\"character_kind\":" << m.character_kind << ","
+                    << "\"is_host\":" << (m.is_host ? "true" : "false") << ","
+                    << "\"in_game_connected\":" << (m.in_game_connected ? "true" : "false") << ","
+                    << "\"telemetry\":";
+                write_telemetry_json(oss, m.telemetry);
+                oss << "}";
+            }
+            oss << "]}";
+        }
+        oss << "]}";
+    };
+
     std::ostringstream oss;
     oss << "{"
         << "\"server\":\"UmbrellaNet\","
@@ -418,17 +718,135 @@ std::string UmbrellaNetServer::status_json_locked() const {
         << "\"f2_gs_tcp\":" << s.ports.f2_gs_tcp_port << ","
         << "\"dns_udp\":" << s.ports.dns_udp_port
         << "},"
-        << "\"modules\":{"
-        << "\"reobf1\":{\"enabled\":" << (s.reobf1.enabled ? "true" : "false")
-        << ",\"online_players\":" << s.reobf1.online_players
-        << ",\"open_rooms\":" << s.reobf1.open_rooms
-        << ",\"active_matches\":" << s.reobf1.active_matches << "},"
-        << "\"reobf2\":{\"enabled\":" << (s.reobf2.enabled ? "true" : "false")
-        << ",\"online_players\":" << s.reobf2.online_players
-        << ",\"open_rooms\":" << s.reobf2.open_rooms
-        << ",\"active_matches\":" << s.reobf2.active_matches << "}"
-        << "}}\n";
+        << "\"modules\":{\"reobf1\":";
+    write_mod(oss, s.reobf1);
+    oss << ",\"reobf2\":";
+    write_mod(oss, s.reobf2);
+    oss << "}}\n";
     return oss.str();
+}
+
+HttpPortal::AdminApiResponse UmbrellaNetServer::handle_admin_api_locked(std::string_view method,
+                                                                        std::string_view path,
+                                                                        std::string_view /*query*/,
+                                                                        std::string_view body) {
+    auto write_accounts = [&](std::ostringstream& oss) {
+        oss << "[";
+        bool first = true;
+        for (const auto& [uid, acc] : world_.accounts()) {
+            if (!first) oss << ",";
+            first = false;
+            oss << "{"
+                << "\"user_id\":" << uid << ","
+                << "\"username\":\"" << json_escape(acc.username) << "\","
+                << "\"banned\":" << (acc.banned ? "true" : "false") << ","
+                << "\"jp_f1_slots\":" << acc.jp_slots_f1.size() << ","
+                << "\"jp_f2_slots\":" << acc.jp_slots_f2.size()
+                << "}";
+        }
+        oss << "]";
+    };
+
+    auto write_rankings = [&](std::ostringstream& oss, GameTitle g) {
+        const auto& recs = world_.recent_results(g);
+        oss << "[";
+        for (std::size_t i = 0; i < recs.size(); ++i) {
+            if (i > 0) oss << ",";
+            const auto& r = recs[recs.size() - 1u - i];
+            oss << "{"
+                << "\"gamesess\":\"" << json_escape(r.gamesess) << "\","
+                << "\"scenario_id\":" << static_cast<unsigned>(r.scenario_id) << ","
+                << "\"difficulty\":" << static_cast<unsigned>(r.difficulty) << ","
+                << "\"clear_time_frames\":" << r.clear_time_frames << ","
+                << "\"result_points\":" << r.result_points
+                << "}";
+        }
+        oss << "]";
+    };
+
+    if (path == "/api/admin/overview" && method == "GET") {
+        std::string st = status_json_locked();
+        if (!st.empty() && st.back() == '\n') st.pop_back();
+        std::ostringstream oss;
+        oss << "{\"ok\":true,\"status\":" << st
+            << ",\"motd\":{\"f1_top_infor\":\"" << json_escape(opts_.f1_top_infor)
+            << "\",\"f2_top_infor\":\"" << json_escape(opts_.f2_top_infor) << "\"}"
+            << ",\"accounts\":";
+        write_accounts(oss);
+        oss << ",\"rankings\":{\"reobf1\":";
+        write_rankings(oss, GameTitle::File1);
+        oss << ",\"reobf2\":";
+        write_rankings(oss, GameTitle::File2);
+        oss << "}}\n";
+        return {200, oss.str()};
+    }
+
+    if (path == "/api/admin/kick" && method == "POST") {
+        const auto uid = json_extract_u32(body, "user_id");
+        if (!uid) return {400, "{\"ok\":false,\"error\":\"missing_user_id\"}\n"};
+        const bool kicked = kick_player_locked(*uid);
+        return {200, std::string("{\"ok\":true,\"kicked\":") + (kicked ? "true" : "false") + "}\n"};
+    }
+
+    if (path == "/api/admin/rooms/close" && method == "POST") {
+        const auto roid = json_extract_u32(body, "room_oid");
+        if (!roid) return {400, "{\"ok\":false,\"error\":\"missing_room_oid\"}\n"};
+        const bool closed = close_room_locked(*roid);
+        return {200, std::string("{\"ok\":true,\"closed\":") + (closed ? "true" : "false") + "}\n"};
+    }
+
+    if (path == "/api/admin/accounts") {
+        if (method == "GET") {
+            std::ostringstream oss;
+            oss << "{\"ok\":true,\"accounts\":";
+            write_accounts(oss);
+            oss << "}\n";
+            return {200, oss.str()};
+        }
+        if (method == "POST") {
+            const std::string action = json_extract_string(body, "action").value_or("create");
+            if (action == "create" || action == "reset_password") {
+                const std::string u = json_extract_string(body, "username").value_or("");
+                const std::string p = json_extract_string(body, "password").value_or("");
+                if (u.empty() || u.size() > 14u || p.empty() || p.size() > 14u) {
+                    return {400, "{\"ok\":false,\"error\":\"invalid_username_or_password\"}\n"};
+                }
+                AccountRecord* acc = world_.register_or_update_account(u, p);
+                if (!acc) return {400, "{\"ok\":false,\"error\":\"create_failed\"}\n"};
+                return {200, "{\"ok\":true,\"user_id\":" + std::to_string(acc->user_id) + "}\n"};
+            }
+            const auto uid = json_extract_u32(body, "user_id");
+            if (!uid) return {400, "{\"ok\":false,\"error\":\"missing_user_id\"}\n"};
+            if (action == "ban" || action == "unban") {
+                const bool ban = (action == "ban");
+                if (!world_.set_account_banned(*uid, ban)) return {404, "{\"ok\":false,\"error\":\"not_found\"}\n"};
+                if (ban) (void)kick_player_locked(*uid);
+                return {200, "{\"ok\":true}\n"};
+            }
+            if (action == "delete") {
+                (void)kick_player_locked(*uid);
+                if (!world_.delete_account(*uid)) return {404, "{\"ok\":false,\"error\":\"not_found\"}\n"};
+                return {200, "{\"ok\":true}\n"};
+            }
+            return {400, "{\"ok\":false,\"error\":\"unknown_action\"}\n"};
+        }
+    }
+
+    if (path == "/api/admin/motd" && method == "POST") {
+        if (auto f1 = json_extract_string(body, "f1_top_infor")) opts_.f1_top_infor = std::move(*f1);
+        if (auto f2 = json_extract_string(body, "f2_top_infor")) opts_.f2_top_infor = std::move(*f2);
+        return {200, "{\"ok\":true}\n"};
+    }
+
+    if (path == "/api/admin/rankings/clear" && method == "POST") {
+        const std::string g = json_extract_string(body, "game").value_or("all");
+        if (g == "reobf1") world_.clear_match_results(GameTitle::File1);
+        else if (g == "reobf2") world_.clear_match_results(GameTitle::File2);
+        else world_.clear_match_results(std::nullopt);
+        return {200, "{\"ok\":true}\n"};
+    }
+
+    return {404, "{\"ok\":false,\"error\":\"not_found\"}\n"};
 }
 
 }  // namespace umbrellanet

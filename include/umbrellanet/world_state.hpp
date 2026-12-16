@@ -19,6 +19,7 @@ struct AccountRecord {
     std::uint32_t user_id = 0;
     std::string username;
     std::string password;
+    bool banned = false;
     std::array<std::uint8_t, 240> profile{};  // SNAP 0xF0 profile; first 0xD0 bytes mirror JP NetMiniData
 
     struct JpCharacterSlot {
@@ -54,6 +55,14 @@ struct AreaChannel {
     std::uint32_t max_users = 100;
 };
 
+struct RoomItemSlotState {
+    bool known_id = false;
+    std::uint16_t item_id = 0;
+    std::int16_t count = -1;          // -1 when unknown, >= 0 when known/seeded
+    std::int16_t uses_observed = 0;   // Incremented on Channel 5 op 0 (ItemSlot_UseOne)
+    std::uint8_t owner_slot = 0xFFu;  // 0..3 when picked up / owned, 0xFF when on floor
+};
+
 struct RoomMember {
     std::uint32_t user_id = 0;
     std::uint8_t slot_index = 0;  // 0..3 (mcsls_w.me; 0 = initial room/session master)
@@ -70,6 +79,11 @@ struct RoomMember {
     // Per-peer JP fragment reassembler when bridging JP TCP -> US/PAL SNAP UDP
     std::vector<std::uint8_t> jp_frag_accum;
     std::uint8_t jp_frag_count = 0;
+
+    // Passively decoded live in-game NETAQ telemetry (zero-mutation observer)
+    LivePlayerTelemetry telemetry;
+    std::uint64_t last_telemetry_ms = 0;
+    bool had_ground_pickup = false;
 };
 
 struct GameRoom {
@@ -78,7 +92,7 @@ struct GameRoom {
     std::uint32_t channel_oid = 0;
     std::uint16_t plaza_id = 1;
     std::uint16_t area_id = 1;
-    std::uint16_t slot_id = 1;  // 1..20 within Area
+    std::uint16_t slot_id = 1;  // 1..30 within Area
     std::string name;
     std::string password;
     std::uint32_t max_players = 4;
@@ -94,6 +108,9 @@ struct GameRoom {
     std::array<std::uint8_t, 6> jp_rules{3, 1, 1, 0, 0, 0};
     std::uint32_t gamesess_id = 0;
     std::uint64_t created_ms = 0;
+    std::uint16_t rng_seed = 0;
+    std::uint64_t mcsls_packets = 0;
+    std::array<RoomItemSlotState, 256> item_slots{};
     std::vector<RoomMember> members;  // Up to 4 members with distinct slot_index 0..3
 };
 
@@ -136,7 +153,7 @@ public:
     void set_sinks(McslsSinkCallbacks sinks) { sinks_ = std::move(sinks); }
 
     // Accounts & Web / SNAP credentials
-    enum class AuthOutcome { Ok, AutoCreated, WrongPassword, NotFound };
+    enum class AuthOutcome { Ok, AutoCreated, WrongPassword, NotFound, Banned };
     struct AuthResult {
         AuthOutcome outcome = AuthOutcome::NotFound;
         AccountRecord* account = nullptr;
@@ -149,6 +166,9 @@ public:
     AccountRecord* find_account_by_id(std::uint32_t user_id);
     const AccountRecord* find_account_by_id(std::uint32_t user_id) const;
     AccountRecord* find_account_by_name(std::string_view username);
+    bool set_account_banned(std::uint32_t user_id, bool banned);
+    bool delete_account(std::uint32_t user_id);
+    const std::map<std::uint32_t, AccountRecord>& accounts() const noexcept { return accounts_; }
     std::size_t account_count() const noexcept { return accounts_.size(); }
 
     std::string issue_jp_web_session(std::uint32_t user_id, GameTitle game);
@@ -208,8 +228,18 @@ public:
 
     std::uint32_t count_players_in_plaza(GameTitle game, std::uint16_t plaza_id) const;
     void record_match_result(MatchClearRecord rec);
+    void clear_match_results(std::optional<GameTitle> game = std::nullopt);
     const std::vector<MatchClearRecord>& recent_results(GameTitle game) const noexcept;
     std::string render_database_html(GameTitle game, std::string_view fallback_html) const;
+
+    // Optional item-slot table seeding & Outbreak 1/2 item/character metadata helpers.
+    bool seed_room_item_slot(std::uint32_t room_oid,
+                             std::uint8_t slot_index,
+                             std::uint16_t item_id,
+                             std::int16_t count);
+    static std::string item_name(std::int32_t item_id);
+    static std::string character_name(std::int16_t character_id, std::uint8_t npc_model = 0);
+    static std::int16_t character_default_max_hp(std::int16_t character_id) noexcept;
 
     // Cross-region mcsls frame routing & JP<->SNAP header translation.
     void route_from_snap_mcsls(std::uint32_t room_oid,
@@ -220,6 +250,11 @@ public:
                              std::uint32_t sender_user_id,
                              std::span<const std::uint8_t> jp_outer_frame);
 
+    // Passive zero-mutation inspector for normalized inner mcsls frames ([u16_le (slot<<12)|len][AQPKTs...]).
+    void inspect_mcsls_inner_frame(GameRoom& room,
+                                   std::uint8_t fallback_slot,
+                                   std::span<const std::uint8_t> inner_mcsls_frame);
+
     // Encodes an inner [u16_le (slot<<12)|len][AQ] record into 1+ JP TCP outer frames (handling >196B split & 0x28 pad).
     static std::vector<std::vector<std::uint8_t>> encode_inner_to_jp_frames(
         std::uint8_t fallback_slot,
@@ -227,6 +262,8 @@ public:
 
 private:
     void init_topology();
+    static void decode_char_msg(GameRoom& room, std::uint8_t player_slot, std::span<const std::uint8_t> msg);
+    static void refresh_member_derived_telemetry(GameRoom& room, RoomMember& member);
     static std::string normalize_key(std::string_view name);
 
     std::uint32_t next_user_id_ = 0x10001u;

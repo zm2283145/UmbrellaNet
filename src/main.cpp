@@ -34,6 +34,7 @@ void print_usage(const char* argv0) {
         << "  --disable-reobf2       Disable File 2 listeners\n"
         << "  --no-auto-register     Require pre-registered accounts via regweb\n"
         << "  --snap-challenge       Force cmd 0x40/0x41 SNAP-SWAN SHA1 challenge on every login\n"
+        << "  --admin-token <token>  Require Bearer/query token for /api/admin/* (default: open on LAN)\n"
         << "  --verbose              Print opcode + hex diagnostics for live PCSX2 testing\n"
         << "  --print-dns-hosts      Print required PS2 DNS hostnames and exit\n"
         << "  --help                 Show this help text\n";
@@ -100,6 +101,8 @@ int main(int argc, char** argv) {
             opts.auto_register_on_login = false;
         } else if (arg == "--snap-challenge") {
             opts.snap_use_challenge = true;
+        } else if (arg == "--admin-token") {
+            opts.admin_token = need_next("--admin-token");
         } else if (arg == "--verbose" || arg == "-v") {
             opts.verbose_wire_log = true;
         } else {

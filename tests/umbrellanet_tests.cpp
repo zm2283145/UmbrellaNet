@@ -161,11 +161,20 @@ private:
     std::intptr_t sock_ = -1;
 };
 
-std::string http_request(std::uint16_t port, std::string_view method, std::string_view path, std::string_view body = "") {
+std::string http_request(std::uint16_t port,
+                         std::string_view method,
+                         std::string_view path,
+                         std::string_view body = "",
+                         std::string_view extra_headers = "") {
     BlockingTcpClient cli("127.0.0.1", port);
     std::string req = std::string(method) + " " + std::string(path) + " HTTP/1.0\r\nHost: 127.0.0.1\r\n";
+    if (!extra_headers.empty()) {
+        req += std::string(extra_headers);
+        if (!req.ends_with("\r\n")) req += "\r\n";
+    }
     if (!body.empty()) {
-        req += "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+        const char* ctype = (body.front() == '{') ? "application/json" : "application/x-www-form-urlencoded";
+        req += std::string("Content-Type: ") + ctype + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
     }
     req += "\r\n" + std::string(body);
     cli.send_all(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(req.data()), req.size()));
@@ -368,6 +377,8 @@ struct SnapClientHelper {
     std::uint32_t user_id = 0;
     std::uint32_t rel_seq = 0;
     std::uint32_t unrel_seq = 0;
+    std::uint32_t last_srv_seq = 0;
+    bool has_srv_seq = false;
     std::uint8_t corr = 1;
 
     void open(std::uint16_t snap_port) {
@@ -459,6 +470,8 @@ struct SnapClientHelper {
         const auto r29 = recv_snap_packets(udp);
         REQUIRE(r29[0].cmd == 0x29u && r29[0].payload.size() >= 12u);
         session_id = read_u32_be(r29[0].payload.data() + 8u);
+        last_srv_seq = r29[0].seq;
+        has_srv_seq = true;
         REQUIRE(session_id != 0);
     }
 
@@ -466,16 +479,26 @@ struct SnapClientHelper {
                                           std::uint8_t cmd,
                                           std::span<const std::uint8_t> body) {
         SnapService::WirePacket p{};
-        p.flags = static_cast<std::uint16_t>(base_flags | 0x8000u);
+        p.flags = static_cast<std::uint16_t>(base_flags | 0x8000u | (has_srv_seq ? 0x4000u : 0u));
         p.corr_id = corr++;
         p.cmd = cmd;
         p.session_id = session_id;
         p.seq = rel_seq++;
+        p.ack = has_srv_seq ? last_srv_seq : 0u;
         p.payload.assign(body.begin(), body.end());
         const SnapService::WirePacket arr[1] = {p};
         REQUIRE(udp.send_to(srv_ip, srv_port, SnapService::serialize_datagram(arr)));
-        auto resp = recv_snap_packets(udp);
-        return resp[0];
+        for (;;) {
+            auto resp = recv_snap_packets(udp);
+            for (const auto& rp : resp) {
+                if ((rp.flags & 0x8000u) != 0u) {
+                    if (has_srv_seq && rp.seq <= last_srv_seq) continue;  // skip duplicate retransmit
+                    last_srv_seq = rp.seq;
+                    has_srv_seq = true;
+                }
+                return rp;
+            }
+        }
     }
 };
 
@@ -1195,7 +1218,307 @@ void test_end_to_end_server_and_cross_region_bridge() {
         }
     }
 
+    // 9. Verify passive zero-mutation mcsls/NETAQ live player telemetry (File 1 SNAP + File 2 JP):
+    {
+        auto append_aqpkt = [](std::vector<std::uint8_t>& app,
+                               std::uint16_t chan,
+                               std::uint8_t pri,
+                               std::uint16_t to_id,
+                               std::uint8_t flags,
+                               std::span<const std::uint8_t> msg) {
+            const std::uint8_t total_len = static_cast<std::uint8_t>(12u + msg.size());
+            const std::size_t padded = (static_cast<std::size_t>(total_len) + 3u) & ~std::size_t(3u);
+            const std::size_t base = app.size();
+            app.resize(base + padded, 0u);
+            write_u16_le(app.data() + base + 0u, chan);
+            app[base + 2u] = pri;
+            app[base + 3u] = total_len;
+            write_u16_le(app.data() + base + 8u, to_id);
+            app[base + 10u] = msg.empty() ? 0u : msg[0];
+            app[base + 11u] = flags;
+            if (!msg.empty()) std::memcpy(app.data() + base + 12u, msg.data(), msg.size());
+        };
+        auto write_f32_le_at = [](std::uint8_t* dst, float v) {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            dst[0] = static_cast<std::uint8_t>(bits & 0xFFu);
+            dst[1] = static_cast<std::uint8_t>((bits >> 8) & 0xFFu);
+            dst[2] = static_cast<std::uint8_t>((bits >> 16) & 0xFFu);
+            dst[3] = static_cast<std::uint8_t>((bits >> 24) & 0xFFu);
+        };
+
+        SnapClientHelper kevin_cli, yoko_cli;
+        kevin_cli.open(ports.snap_udp_port);
+        yoko_cli.open(ports.snap_udp_port);
+        kevin_cli.login("kevf1@cei-auth", "stars", 0x0000CAE0u);
+        yoko_cli.login("yokof1@cei-auth", "umb", 0x0000CAE0u);
+
+        // Find obmf01 channel & create room
+        std::vector<std::uint8_t> q_f01 = {0, 0, 0, 1, 1, 0, 0, 0, 'N', 'A', 'M', 'E', 0x41u};
+        q_f01.resize(q_f01.size() + 16u, 0u);
+        std::memcpy(q_f01.data() + q_f01.size() - 16u, "obmf01", 6u);
+        const auto r_f01 = kevin_cli.call_reliable(0x1000u, 0x48u, q_f01);
+        const std::uint32_t obmf01_oid = read_u32_be(r_f01.payload.data() + 12u + 0x20u);
+
+        std::vector<std::uint8_t> j_f01;
+        append_u32_be(j_f01, obmf01_oid);
+        REQUIRE(kevin_cli.call_reliable(0x1000u, 0x06u, j_f01).cmd == 0x28u);
+        REQUIRE(yoko_cli.call_reliable(0x1000u, 0x06u, j_f01).cmd == 0x28u);
+
+        std::vector<std::uint8_t> cr_tel(44u, 0u);
+        std::memcpy(cr_tel.data(), "JBAR LIVE", 9u);
+        write_u32_be(cr_tel.data() + 0x10u, 4u);
+        write_u32_be(cr_tel.data() + 0x24u, 1u);
+        const auto r_cr_tel = kevin_cli.call_reliable(0x1000u, 0x04u, cr_tel);
+        const std::uint32_t tel_rm_oid = read_u32_be(r_cr_tel.payload.data() + 4u);
+
+        std::vector<std::uint8_t> jr_tel(24u, 0u);
+        write_u32_be(jr_tel.data(), tel_rm_oid);
+        REQUIRE(yoko_cli.call_reliable(0u, 0x06u, jr_tel).cmd == 0x28u);
+        (void)recv_snap_packets(kevin_cli.udp);  // drain cmd 0x06 join push
+
+        // Seed ground ItemSlot #12 as Shotgun (0x0B) with 7 shells
+        REQUIRE(host.raw_server()->seed_room_item_slot(tel_rm_oid, 12u, 0x0Bu, 7));
+
+        const std::uint8_t en1[4] = {0, 0, 0, 1};
+        REQUIRE(kevin_cli.call_reliable(0u, 0x0Du, en1).cmd == 0x28u);
+        (void)recv_snap_packets(yoko_cli.udp);  // drain cmd 0x0C push
+
+        // Build inner mcsls frame from Kevin (slot 0) containing:
+        //  - Chan 6 msg 0: RNG seed 0xBEEF
+        //  - Chan 6 msg 1: slot 0 -> Kevin (char=0), costume 1
+        //  - Chan 1 bundled (m[0]=0): CharMsg kind 12 (items=[12, 14, 0, 0]) + File 1 CharMsg kind 1 (0x2CB)
+        //  - Chan 5 msg 9: two shots from personal slot 99 (Kevin's .45 Auto: 7 -> 5) + one shot from Shotgun #12 (7 -> 6)
+        std::vector<std::uint8_t> app;
+        const std::uint8_t m_seed[8] = {0u, 8u, 0u, 0u, 0u, 0u, 0xEFu, 0xBEu};
+        const std::uint8_t m_char[8] = {1u, 8u, 0u, 0u, 0u, 0u, 1u, 0u};  // slot=0, char=0 (Kevin), costume=1
+        append_aqpkt(app, 6u, 4u, 6u, 0u, m_seed);
+        append_aqpkt(app, 6u, 4u, 6u, 0u, m_char);
+
+        std::vector<std::uint8_t> cm12 = {12u, 8u, 0u, 0u, 12u, 14u, 0u, 0u};
+        std::vector<std::uint8_t> cm1(0x2Cu, 0u);
+        cm1[0] = 1u;
+        cm1[1] = 0x2Cu;
+        cm1[0x04] = 2u;  // aiming/firing
+        write_f32_le_at(cm1.data() + 0x08u, 125.5f);
+        write_f32_le_at(cm1.data() + 0x0Cu, 0.0f);
+        write_f32_le_at(cm1.data() + 0x10u, -340.0f);
+        write_u16_le(cm1.data() + 0x16u, 520u);  // HP = 520 / 2300 -> Danger!
+        cm1[0x18] = 0x03u;                       // Bleed (0x1) | Poison (0x2)
+        cm1[0x1C] = 99u;                         // Personal extraItems slot -> Kevin's .45 Auto!
+        cm1[0x24] = 7u;                          // Room #7
+        cm1[0x27] = 2u;                          // Virus stage 2 (80-89%)
+
+        std::vector<std::uint8_t> bundle = {0u, static_cast<std::uint8_t>(4u + cm12.size() + cm1.size()), 0u, 0u};
+        bundle.insert(bundle.end(), cm12.begin(), cm12.end());
+        bundle.insert(bundle.end(), cm1.begin(), cm1.end());
+        append_aqpkt(app, 1u, 4u, 1u, 0u, bundle);
+
+        const std::uint8_t m_shot_45[8] = {9u, 8u, 0u, 0u, 99u, 0u, 0u, 0u};
+        const std::uint8_t m_shot_sg[8] = {9u, 8u, 0u, 0u, 12u, 0u, 0u, 0u};
+        append_aqpkt(app, 5u, 4u, 5u, 0u, m_shot_45);
+        append_aqpkt(app, 5u, 4u, 5u, 0u, m_shot_45);
+        append_aqpkt(app, 5u, 4u, 5u, 0u, m_shot_sg);
+
+        std::vector<std::uint8_t> inner_tel(2u + app.size());
+        write_u16_le(inner_tel.data(), static_cast<std::uint16_t>((0u << 12) | app.size()));
+        std::memcpy(inner_tel.data() + 2u, app.data(), app.size());
+
+        SnapService::WirePacket tx_tel{};
+        tx_tel.flags = 0xA000u;
+        tx_tel.cmd = 0x0Fu;
+        tx_tel.session_id = kevin_cli.session_id;
+        tx_tel.seq = kevin_cli.rel_seq++;
+        tx_tel.payload = inner_tel;
+        const SnapService::WirePacket arr_tel[1] = {tx_tel};
+        REQUIRE(kevin_cli.udp.send_to(kevin_cli.srv_ip, kevin_cli.srv_port, SnapService::serialize_datagram(arr_tel)));
+
+        // Yoko MUST receive the EXACT inner_tel bytes with zero mutation!
+        const auto yoko_rx = recv_snap_packets(yoko_cli.udp);
+        REQUIRE(yoko_rx[0].cmd == 0x0Fu && yoko_rx[0].payload == inner_tel);
+
+        // Verify live telemetry in ServerSnapshot AND /api/status JSON!
+        const auto snap_tel = host.snapshot();
+        const RoomSummaryView* found_rm = nullptr;
+        for (const auto& r : snap_tel.reobf1.rooms) {
+            if (r.room_oid == tel_rm_oid) {
+                found_rm = &r;
+                break;
+            }
+        }
+        REQUIRE(found_rm != nullptr);
+        REQUIRE(found_rm->rng_seed == 0xBEEFu);
+        REQUIRE(found_rm->mcsls_packets == 1u);
+        REQUIRE(!found_rm->members.empty());
+        const LivePlayerTelemetry& kt = found_rm->members[0].telemetry;
+        REQUIRE(kt.active);
+        REQUIRE(kt.character_id == 0 && kt.character_name == "Kevin Ryman");
+        REQUIRE(kt.room_id == 7u);
+        REQUIRE(kt.hp == 520 && kt.max_hp == 2300);
+        REQUIRE(kt.condition == "Danger" && kt.bleeding && kt.poisoned);
+        REQUIRE(kt.virus_stage == 2u && kt.virus_min_pct == 80u && kt.virus_max_pct == 89u);
+        REQUIRE(kt.equipped_item_id == 0x190 && kt.equipped_weapon == "Kevin's .45 Auto");
+        REQUIRE(kt.equipped_ammo == 5);  // 7 initial - 2 shots!
+        bool saw_shotgun_6 = false;
+        for (const auto& it : kt.items) {
+            if (it.slot_index == 12u && it.item_name == "Shotgun" && it.count == 6) saw_shotgun_6 = true;
+        }
+        REQUIRE(saw_shotgun_6);
+
+        const std::string st_json = http_request(ports.http_port, "GET", "/api/status");
+        REQUIRE(st_json.find("\"character_name\":\"Kevin Ryman\"") != std::string::npos);
+        REQUIRE(st_json.find("\"equipped_weapon\":\"Kevin's .45 Auto\"") != std::string::npos);
+        REQUIRE(st_json.find("\"equipped_ammo\":5") != std::string::npos);
+
+        // Also unit-verify File 2's shifted CharMsg kind 1 (+0x12 hp, +0x14 status, +0x18 room, +0x19 virus, +0x1A hand)
+        // + CharMsg kind 15 (Yoko knapsack) directly on WorldState!
+        WorldState ws_f2;
+        RoomMember f2_host{};
+        f2_host.user_id = 1u;
+        f2_host.slot_index = 0u;
+        const auto f2_chans = ws_f2.search_snap_channels(GameTitle::File2, std::nullopt, "ob2p0101", "", "");
+        REQUIRE(!f2_chans.empty());
+        GameRoom* f2_rm = ws_f2.create_room(GameTitle::File2, f2_chans[0]->channel_oid, 1u, "F2 LAB", "", 4u, 1u, 0u, f2_host);
+        REQUIRE(f2_rm != nullptr);
+        ws_f2.seed_room_item_slot(f2_rm->room_oid, 21u, 0x138u, 1);  // Daylight in Yoko's pack!
+
+        std::vector<std::uint8_t> f2_app;
+        const std::uint8_t m_yoko[8] = {1u, 8u, 0u, 0u, 0u, 6u, 0u, 0u};  // Yoko (char=6, max_hp=1300)
+        append_aqpkt(f2_app, 6u, 4u, 6u, 0u, m_yoko);
+        const std::uint8_t cm15[8] = {15u, 8u, 0u, 0u, 21u, 0u, 0u, 0u};
+        append_aqpkt(f2_app, 1u, 4u, 1u, 0u, cm15);
+        std::vector<std::uint8_t> f2_cm1(0x2Cu, 0u);
+        f2_cm1[0] = 1u;
+        f2_cm1[1] = 0x2Cu;
+        write_u16_le(f2_cm1.data() + 0x08u, static_cast<std::uint16_t>(static_cast<std::int16_t>(-210)));
+        write_u16_le(f2_cm1.data() + 0x0Au, static_cast<std::uint16_t>(static_cast<std::int16_t>(440)));
+        write_f32_le_at(f2_cm1.data() + 0x0Cu, 12.5f);
+        write_u16_le(f2_cm1.data() + 0x12u, 1150u);  // Fine (1150 / 1300)
+        f2_cm1[0x18] = 19u;                          // Room #19
+        f2_cm1[0x19] = 1u;                           // Virus stage 1 (50-79%)
+        f2_cm1[0x1A] = 21u;                          // Daylight equipped in hand!
+        append_aqpkt(f2_app, 1u, 4u, 1u, 0u, f2_cm1);
+
+        std::vector<std::uint8_t> f2_inner(2u + f2_app.size());
+        write_u16_le(f2_inner.data(), static_cast<std::uint16_t>(f2_app.size()));
+        std::memcpy(f2_inner.data() + 2u, f2_app.data(), f2_app.size());
+        ws_f2.inspect_mcsls_inner_frame(*f2_rm, 0u, f2_inner);
+
+        const auto& yt = f2_rm->members[0].telemetry;
+        REQUIRE(yt.character_name == "Yoko Suzuki" && yt.hp == 1150 && yt.max_hp == 1300);
+        REQUIRE(yt.condition == "Fine" && yt.room_id == 19u && yt.virus_stage == 1u);
+        REQUIRE(yt.equipped_weapon == "Daylight" && yt.equipped_ammo == 1);
+    }
+
     host.stop();
+
+    // 10. Verify Standalone /admin Dashboard, --admin-token Bearer protection, and /api/admin/* moderation:
+    {
+        ServerOptions aopts;
+        aopts.bind_ip = "127.0.0.1";
+        aopts.public_ip = "127.0.0.1";
+        aopts.http_port = 0;
+        aopts.app01_tcp_port = 0;
+        aopts.snap_udp_port = 0;
+        aopts.f1_lbs_tcp_port = 0;
+        aopts.f1_gs_tcp_port = 0;
+        aopts.f2_lbs_tcp_port = 0;
+        aopts.f2_gs_tcp_port = 0;
+        aopts.admin_token = "umb-secret-42";
+
+        UmbrellaNetServer adm_srv(aopts);
+        std::string aerr;
+        REQUIRE(adm_srv.start_background(&aerr));
+        const auto aports = adm_srv.bound_ports();
+
+        // /admin UI shell loads cleanly
+        const std::string ui_resp = http_request(aports.http_port, "GET", "/admin");
+        REQUIRE(ui_resp.find("200 OK") != std::string::npos);
+        REQUIRE(ui_resp.find("UmbrellaNet Command Console") != std::string::npos);
+
+        // /api/admin/overview rejects missing/wrong token with 401 and accepts valid Bearer token
+        const std::string unauth = http_request(aports.http_port, "GET", "/api/admin/overview");
+        REQUIRE(unauth.find("401 Unauthorized") != std::string::npos);
+
+        const std::string auth_hdr = "Authorization: Bearer umb-secret-42\r\n";
+        const std::string ov_ok = http_request(aports.http_port, "GET", "/api/admin/overview", "", auth_hdr);
+        REQUIRE(ov_ok.find("200 OK") != std::string::npos && ov_ok.find("\"ok\":true") != std::string::npos);
+
+        // Create account via /api/admin/accounts, log in over SNAP, create a room, then test close_room + ban + MOTD
+        const std::string cr_acc = http_request(aports.http_port,
+                                                "POST",
+                                                "/api/admin/accounts",
+                                                "{\"action\":\"create\",\"username\":\"wesker\",\"password\":\"uroboros\"}",
+                                                auth_hdr);
+        REQUIRE(cr_acc.find("\"ok\":true") != std::string::npos);
+
+        SnapClientHelper w_cli;
+        w_cli.open(aports.snap_udp_port);
+        w_cli.login("wesker@cei-auth", "uroboros", 0x0000CAE0u);
+        REQUIRE(adm_srv.snapshot().reobf1.online_players == 1u);
+
+        std::vector<std::uint8_t> q_f01 = {0, 0, 0, 1, 1, 0, 0, 0, 'N', 'A', 'M', 'E', 0x41u};
+        q_f01.resize(q_f01.size() + 16u, 0u);
+        std::memcpy(q_f01.data() + q_f01.size() - 16u, "obmf01", 6u);
+        const auto rf = w_cli.call_reliable(0x1000u, 0x48u, q_f01);
+        const std::uint32_t ch_oid = read_u32_be(rf.payload.data() + 12u + 0x20u);
+        std::vector<std::uint8_t> jf;
+        append_u32_be(jf, ch_oid);
+        REQUIRE(w_cli.call_reliable(0x1000u, 0x06u, jf).cmd == 0x28u);
+
+        std::vector<std::uint8_t> cr_w(44u, 0u);
+        std::memcpy(cr_w.data(), "STUCK ROOM", 10u);
+        write_u32_be(cr_w.data() + 0x10u, 4u);
+        write_u32_be(cr_w.data() + 0x24u, 1u);
+        const auto rcw = w_cli.call_reliable(0x1000u, 0x04u, cr_w);
+        const std::uint32_t w_roid = read_u32_be(rcw.payload.data() + 4u);
+        REQUIRE(adm_srv.snapshot().reobf1.open_rooms == 1u);
+
+        // Close room via /api/admin/rooms/close -> room disappears & client receives cmd 0x05 push!
+        const std::string cl_rm = http_request(
+            aports.http_port, "POST", "/api/admin/rooms/close", "{\"room_oid\":" + std::to_string(w_roid) + "}", auth_hdr);
+        REQUIRE(cl_rm.find("\"closed\":true") != std::string::npos);
+        REQUIRE(adm_srv.snapshot().reobf1.open_rooms == 0u);
+        const auto push_rm = recv_snap_packets(w_cli.udp);
+        REQUIRE(push_rm[0].cmd == 0x05u);
+
+        // Ban wesker via /api/admin/accounts -> kicks active SNAP session immediately & blocks re-login!
+        const std::string ban_r = http_request(aports.http_port,
+                                               "POST",
+                                               "/api/admin/accounts",
+                                               "{\"action\":\"ban\",\"user_id\":" + std::to_string(w_cli.user_id) + "}",
+                                               auth_hdr);
+        REQUIRE(ban_r.find("\"ok\":true") != std::string::npos);
+        REQUIRE(adm_srv.snapshot().reobf1.online_players == 0u);
+
+        // Verify banned account gets cmd 0x2E Auth Error on SNAP re-login attempt
+        UdpEndpoint banned_ep;
+        REQUIRE(banned_ep.open(0x7F000001u, 0));
+        std::vector<std::uint8_t> bp2c(92u, 0u);
+        std::memcpy(bp2c.data(), "wesker@cei-auth", 15u);
+        write_u32_be(bp2c.data() + 0x20u, 0xF7E00001u);
+        write_u32_be(bp2c.data() + 0x24u, (0x0000CAE0u & 0xFFFEu) | 0x0100u);
+        SnapService::WirePacket breq{};
+        breq.flags = 0x3000u;
+        breq.cmd = 0x2Cu;
+        breq.payload = std::move(bp2c);
+        const SnapService::WirePacket barr[1] = {breq};
+        REQUIRE(banned_ep.send_to(0x7F000001u, aports.snap_udp_port, SnapService::serialize_datagram(barr)));
+        const auto brx = recv_snap_packets(banned_ep);
+        REQUIRE(brx[0].cmd == 0x2Eu);
+
+        // Update MOTD live via /api/admin/motd & verify in overview
+        const std::string motd_r = http_request(aports.http_port,
+                                                "POST",
+                                                "/api/admin/motd",
+                                                "{\"f1_top_infor\":\"<BODY>MAINTENANCE AT 22:00<END>\"}",
+                                                auth_hdr);
+        REQUIRE(motd_r.find("\"ok\":true") != std::string::npos);
+        const std::string ov2 = http_request(aports.http_port, "GET", "/api/admin/overview", "", auth_hdr);
+        REQUIRE(ov2.find("MAINTENANCE AT 22:00") != std::string::npos);
+
+        adm_srv.stop();
+    }
 }
 
 }  // namespace

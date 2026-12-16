@@ -33,6 +33,22 @@ std::string format_jp_id6(std::uint32_t n) {
     return std::string(buf, 6);
 }
 
+std::int16_t read_i16_le(const std::uint8_t* p) noexcept {
+    return static_cast<std::int16_t>(read_u16_le(p));
+}
+
+std::uint32_t read_u32_le(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+float read_f32_le(const std::uint8_t* p) noexcept {
+    const std::uint32_t bits = read_u32_le(p);
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
 }  // namespace
 
 WorldState::WorldState() { init_topology(); }
@@ -171,6 +187,9 @@ WorldState::AuthResult WorldState::authenticate(std::string_view raw_username,
 
     if (auto it = accounts_by_name_.find(key); it != accounts_by_name_.end()) {
         AccountRecord& acc = accounts_[it->second];
+        if (acc.banned) {
+            return {AuthOutcome::Banned, nullptr};
+        }
         if (acc.password != password) {
             return {AuthOutcome::WrongPassword, nullptr};
         }
@@ -219,6 +238,21 @@ AccountRecord* WorldState::find_account_by_name(std::string_view username) {
     const std::string key = normalize_key(username);
     auto it = accounts_by_name_.find(key);
     return it == accounts_by_name_.end() ? nullptr : find_account_by_id(it->second);
+}
+
+bool WorldState::set_account_banned(std::uint32_t user_id, bool banned) {
+    AccountRecord* acc = find_account_by_id(user_id);
+    if (!acc) return false;
+    acc->banned = banned;
+    return true;
+}
+
+bool WorldState::delete_account(std::uint32_t user_id) {
+    auto it = accounts_.find(user_id);
+    if (it == accounts_.end()) return false;
+    accounts_by_name_.erase(normalize_key(it->second.username));
+    accounts_.erase(it);
+    return true;
 }
 
 std::string WorldState::issue_jp_web_session(std::uint32_t user_id, GameTitle game) {
@@ -542,6 +576,11 @@ void WorldState::record_match_result(MatchClearRecord rec) {
     }
 }
 
+void WorldState::clear_match_results(std::optional<GameTitle> game) {
+    if (!game || *game == GameTitle::File1) f1_results_.clear();
+    if (!game || *game == GameTitle::File2) f2_results_.clear();
+}
+
 const std::vector<MatchClearRecord>& WorldState::recent_results(GameTitle game) const noexcept {
     return game == GameTitle::File1 ? f1_results_ : f2_results_;
 }
@@ -593,6 +632,661 @@ std::string WorldState::render_database_html(GameTitle game, std::string_view fa
     oss << "<P><A HREF=\"mmbb://BACK_TO_MENU\">Return to Lobby</A></P>"
         << "</CENTER></BODY></HTML>";
     return oss.str();
+}
+
+bool WorldState::seed_room_item_slot(std::uint32_t room_oid,
+                                     std::uint8_t slot_index,
+                                     std::uint16_t item_id,
+                                     std::int16_t count) {
+    if (slot_index == 0) return false;
+    GameRoom* room = find_room_by_oid(room_oid);
+    if (!room) return false;
+    RoomItemSlotState& st = room->item_slots[slot_index];
+    st.known_id = true;
+    st.item_id = item_id;
+    st.count = count;
+    for (auto& m : room->members) {
+        refresh_member_derived_telemetry(*room, m);
+    }
+    return true;
+}
+
+std::string WorldState::character_name(std::int16_t character_id, std::uint8_t npc_model) {
+    if (npc_model > 0) {
+        return "NPC #" + std::to_string(static_cast<unsigned>(npc_model - 1u));
+    }
+    switch (character_id) {
+    case 0: return "Kevin Ryman";
+    case 1: return "Mark Wilkins";
+    case 2: return "Jim Chapman";
+    case 3: return "George Hamilton";
+    case 4: return "David King";
+    case 5: return "Alyssa Ashcroft";
+    case 6: return "Yoko Suzuki";
+    case 7: return "Cindy Lennox";
+    default: return character_id >= 0 ? ("Survivor #" + std::to_string(character_id)) : "Unassigned";
+    }
+}
+
+std::int16_t WorldState::character_default_max_hp(std::int16_t character_id) noexcept {
+    switch (character_id) {
+    case 0: return 2300;  // Kevin
+    case 1: return 3000;  // Mark
+    case 2: return 1800;  // Jim
+    case 3: return 2100;  // George
+    case 4: return 2200;  // David
+    case 5: return 2000;  // Alyssa
+    case 6: return 1300;  // Yoko
+    case 7: return 1500;  // Cindy
+    default: return 2000;
+    }
+}
+
+std::string WorldState::item_name(std::int32_t item_id) {
+    if (item_id < 0) return "Unknown";
+    switch (item_id) {
+    // Firearms & Launchers
+    case 0x00: return "Handgun";
+    case 0x01: return "Handgun SG";
+    case 0x02: return "Handgun GL";
+    case 0x03: return "Magnum Handgun";
+    case 0x04: return "Magnum Revolver";
+    case 0x05: return "Handgun HP";
+    case 0x06: return "High Power Revolver";
+    case 0x07: return "Revolver";
+    case 0x08: return "Burst Handgun";
+    case 0x0A: return "Submachine Gun";
+    case 0x0B: return "Shotgun";
+    case 0x0C: return "Shotgun E";
+    case 0x0D: return "Hunting Rifle";
+    case 0x0E: return "Assault Rifle";
+    case 0x0F: return "Capsule Shooter (B)";
+    case 0x10: return "Capsule Shooter (R)";
+    case 0x11: return "Capsule Shooter (G)";
+    case 0x12: return "Capsule Shooter (W)";
+    case 0x13: return "Mine Detector";
+    case 0x14: return "Rocket Launcher";
+    case 0x17: return "Grenade Launcher (Burst)";
+    case 0x18: return "Grenade Launcher (Flame)";
+    case 0x19: return "Grenade Launcher (Acid)";
+    case 0x1A: return "Grenade Launcher (Ext)";
+    case 0x1B: return "Grenade Launcher (Gas)";
+    case 0x1C: return "Pesticide Spray";
+    case 0x1D: return "Flame Spray";
+    case 0x1E: return "Stun Gun";
+    case 0x1F: return "Nail Gun";
+    case 0x20: return "Ampoule Shooter";
+
+    // Melee & Thrown Weapons
+    case 0x64: return "Survival Knife";
+    case 0x65: return "Folding Knife";
+    case 0x66: return "Kitchen Knife";
+    case 0x67: return "Iron Pipe";
+    case 0x68: return "Bent Iron Pipe";
+    case 0x69: return "Broken Iron Pipe";
+    case 0x6A: return "Long Pole";
+    case 0x6B: return "Square Timber";
+    case 0x6C: return "Detonator Switch";
+    case 0x6D: return "Axe";
+    case 0x6E: return "Deck Brush";
+    case 0x6F: return "Wooden Stick";
+    case 0x70: return "Stick Stub";
+    case 0x71: return "Spear";
+    case 0x72: return "Molotov Cocktail";
+    case 0x73: return "Hammer";
+    case 0x74: return "Crutch";
+    case 0x75: return "Stun Rod";
+    case 0x76: return "Concrete Piece";
+    case 0x77: return "Broken Crutch";
+
+    // Chemical Bottles & Explosives
+    case 0x9B: return "Empty Bottle";
+    case 0x9C: return "Red Chemical";
+    case 0x9D: return "Solvent Bottle";
+    case 0x9E: return "Yellow Chemical";
+    case 0x9F: return "Grey Chemical";
+    case 0xA0: return "Time Bomb";
+
+    // Magazines & Loaders
+    case 0xC8: return "Handgun Magazine";
+    case 0xC9: return "Handgun SG Magazine";
+    case 0xCA: return "Handgun GL Magazine";
+    case 0xCB: return "Magnum Handgun Mag";
+    case 0xCC: return "Magnum Speed Loader";
+    case 0xCD: return "Revolver Speed Loader";
+    case 0xCE: return "SMG Magazine";
+    case 0xCF: return "Assault Rifle Magazine";
+    case 0xD1: return "Burst Handgun Magazine";
+    case 0xD2: return ".45 Auto Magazine";
+    case 0xD3: return "Handgun HP Magazine";
+
+    // Ammunition
+    case 0xFA: return "Handgun Rounds";
+    case 0xFB: return "Magnum Handgun Rounds";
+    case 0xFC: return "Magnum Revolver Rounds";
+    case 0xFD: return "Revolver Rounds";
+    case 0xFE: return "Shotgun Shells";
+    case 0xFF: return "Rifle Rounds";
+    case 0x100: return "Rocket Rounds";
+    case 0x101: return "Burst Grenade Rounds";
+    case 0x102: return "Flame Grenade Rounds";
+    case 0x103: return "Acid Grenade Rounds";
+    case 0x105: return "Gas Grenade Rounds";
+    case 0x106: return ".45 Auto Rounds";
+
+    // Herbs & Medicine
+    case 0x12C: return "Green Herb";
+    case 0x12D: return "Blue Herb";
+    case 0x12E: return "Red Herb";
+    case 0x12F: return "Mixed Herb (G+G)";
+    case 0x130: return "Mixed Herb (G+G+G)";
+    case 0x131: return "Mixed Herb (G+R)";
+    case 0x132: return "Mixed Herb (G+B)";
+    case 0x133: return "Mixed Herb (G+G+B)";
+    case 0x134: return "Mixed Herb (G+R+B)";
+    case 0x135: return "First Aid Spray";
+    case 0x136: return "Recovery Medicine";
+    case 0x137: return "Hemostat";
+    case 0x138: return "Daylight";
+    case 0x139: return "Mixed Herb (B+R)";
+    case 0x13A: return "Antidote";
+    case 0x13B: return "Recovery Medicine (L)";
+    case 0x13C: return "Antivirus";
+    case 0x13D: return "Antivirus (L)";
+    case 0x13E: return "Recovery Base";
+
+    // Personal & Special Items
+    case 0x190: return "Kevin's .45 Auto";
+    case 0x191: return "Mark's Handgun";
+    case 0x192: return "Wallet";
+    case 0x193: return "Coin";
+    case 0x194: return "Key Pick";
+    case 0x195: return "Medical Set";
+    case 0x196: return "Tool Pouch";
+    case 0x197: return "David's Folding Knife";
+    case 0x198: return "Monkey Wrench";
+    case 0x199: return "Vinyl Tape";
+    case 0x19A: return "Junk Parts";
+    case 0x19B: return "Picking Tool";
+    case 0x19C: return "Yoko's Knapsack";
+    case 0x19D: return "Herb Case";
+    case 0x19E: return "Lockpick (I)";
+    case 0x19F: return "Lockpick (S)";
+    case 0x1A0: return "Lockpick (W)";
+    case 0x1A1: return "Lockpick (P)";
+    case 0x1A2: return "Tourniquet";
+    case 0x1A3: return "Lucky Coin";
+    case 0x1A4: return "Charm";
+
+    // Craft / Misc
+    case 0x1C2: return "Lighter";
+    case 0x1C3: return "Alcohol Bottle";
+    case 0x1C4: return "Newspaper Bottle";
+    case 0x1C5: return "Broken Handgun";
+    case 0x1C6: return "Broken Shotgun";
+    case 0x1C7: return "Battery";
+    case 0x1C8: return "Broken Handgun SG";
+    default:
+        if (item_id >= 10000) return "Scenario Key #" + std::to_string(item_id - 10000);
+        return "Item 0x" + ([](int v) {
+            char b[12];
+            std::snprintf(b, sizeof(b), "%X", static_cast<unsigned>(v));
+            return std::string(b);
+        })(item_id);
+    }
+}
+
+void WorldState::refresh_member_derived_telemetry(GameRoom& room, RoomMember& member) {
+    LivePlayerTelemetry& t = member.telemetry;
+    t.slot_index = member.slot_index;
+
+    // Fallback to lobby NetMiniData character choice (+0xC8/+0xCA) until Channel 6 msg 1 arrives.
+    if (t.character_id < 0) {
+        bool has_mini = false;
+        for (std::size_t k = 0xC8u; k <= 0xCFu; ++k) {
+            if (member.profile[k] != 0u) {
+                has_mini = true;
+                break;
+            }
+        }
+        if (has_mini) {
+            const auto cid = static_cast<std::int16_t>(
+                static_cast<std::uint16_t>(member.profile[0xC8]) |
+                (static_cast<std::uint16_t>(member.profile[0xC9]) << 8));
+            const auto ckind = static_cast<std::int16_t>(
+                static_cast<std::uint16_t>(member.profile[0xCA]) |
+                (static_cast<std::uint16_t>(member.profile[0xCB]) << 8));
+            if (ckind == 0 && cid >= 0 && cid < 8) {
+                t.character_id = cid;
+            } else if (ckind != 0 && cid >= 0 && cid < 254) {
+                t.npc_model = static_cast<std::uint8_t>(cid + 1);
+            }
+        }
+    }
+    t.character_name = character_name(t.character_id, t.npc_model);
+
+    if (t.max_hp <= 0) {
+        t.max_hp = character_default_max_hp(t.character_id);
+    }
+    if (t.hp > t.max_hp) {
+        t.max_hp = t.hp;
+    }
+
+    // Status bitmask (person_fields.h: 0x1 bleed, 0x2 poison, 0x8|0x10 dying, 0x20 dead, 0x120 down)
+    t.bleeding = (t.status_flags & 0x001u) != 0u;
+    t.poisoned = (t.status_flags & 0x002u) != 0u;
+    t.dying = (t.status_flags & 0x018u) != 0u;
+    t.dead = (t.status_flags & 0x020u) != 0u || (t.active && t.hp <= 0 && t.packets_decoded > 0);
+    t.down = !t.dead && ((t.status_flags & 0x100u) != 0u || t.dying);
+
+    if (t.zombified) {
+        t.condition = "Zombie";
+    } else if (t.dead) {
+        t.condition = "Dead";
+    } else if (t.down) {
+        t.condition = "Down";
+    } else if (!t.active) {
+        t.condition = "Standby";
+    } else if (t.hp <= (t.max_hp / 4)) {
+        t.condition = "Danger";
+    } else if (t.hp <= (t.max_hp * 60) / 100) {
+        t.condition = "Caution";
+    } else {
+        t.condition = "Fine";
+    }
+
+    // Virus gauge stage (classify_selected_actor_stat_percent: 0:<50%, 1:50-79%, 2:80-89%, 3:>=90%)
+    switch (t.virus_stage) {
+    case 0: t.virus_min_pct = 0; t.virus_max_pct = 49; break;
+    case 1: t.virus_min_pct = 50; t.virus_max_pct = 79; break;
+    case 2: t.virus_min_pct = 80; t.virus_max_pct = 89; break;
+    default:
+        t.virus_stage = 3;
+        t.virus_min_pct = t.zombified ? 100 : 90;
+        t.virus_max_pct = 100;
+        break;
+    }
+
+    if (t.inventory_slots.size() != 4u) t.inventory_slots.assign(4u, 0u);
+    if (t.pack_slots.size() != 4u) t.pack_slots.assign(4u, 0u);
+
+    // Infer personal starting weapons when a personal extraItems slot is equipped (not in inventory_slots/pack_slots)
+    // or when Mark spawns with his signature Handgun in slot 0 before any ground pickup.
+    auto in_bag = [&](std::uint8_t s) {
+        for (std::uint8_t v : t.inventory_slots) if (v == s) return true;
+        for (std::uint8_t v : t.pack_slots) if (v == s) return true;
+        return false;
+    };
+    if (t.hand_slot != 0u && t.hand_slot != 0xFFu && !room.item_slots[t.hand_slot].known_id && !in_bag(t.hand_slot)) {
+        RoomItemSlotState& hs = room.item_slots[t.hand_slot];
+        if (t.character_id == 0) {  // Kevin's .45 Auto (personal extraItems[0], 7 rounds)
+            hs.known_id = true;
+            hs.item_id = 0x190u;
+            hs.count = static_cast<std::int16_t>(std::max<int>(0, 7 - hs.uses_observed));
+            hs.owner_slot = member.slot_index;
+        } else if (t.character_id == 4) {  // David's Folding Knife (personal extraItems)
+            hs.known_id = true;
+            hs.item_id = 0x197u;
+            hs.count = 1;
+            hs.owner_slot = member.slot_index;
+        }
+    }
+    if (t.character_id == 1 && !member.had_ground_pickup && t.inventory_slots[0] != 0u &&
+        !room.item_slots[t.inventory_slots[0]].known_id) {
+        // Mark's Handgun spawns in his main inventory[0] with 15 rounds.
+        RoomItemSlotState& ms = room.item_slots[t.inventory_slots[0]];
+        ms.known_id = true;
+        ms.item_id = 0x191u;
+        ms.count = static_cast<std::int16_t>(std::max<int>(0, 15 - ms.uses_observed));
+        ms.owner_slot = member.slot_index;
+    }
+
+    // Build materialized inventory + equipped weapon view
+    t.items.clear();
+    auto push_slot_view = [&](std::uint8_t sidx, bool is_pack) {
+        if (sidx == 0u || sidx == 0xFFu) return;
+        const RoomItemSlotState& st = room.item_slots[sidx];
+        InventorySlotTelemetry iv;
+        iv.slot_index = sidx;
+        iv.item_id = st.known_id ? static_cast<std::int32_t>(st.item_id) : -1;
+        iv.item_name = st.known_id ? item_name(iv.item_id) : ("Slot #" + std::to_string(sidx));
+        iv.count = st.count;
+        iv.uses_observed = st.uses_observed;
+        iv.equipped = (t.hand_slot == sidx);
+        iv.is_pack_slot = is_pack;
+        t.items.push_back(std::move(iv));
+    };
+    for (std::uint8_t sidx : t.inventory_slots) push_slot_view(sidx, false);
+    for (std::uint8_t sidx : t.pack_slots) push_slot_view(sidx, true);
+
+    if (t.hand_slot != 0u && t.hand_slot != 0xFFu) {
+        const RoomItemSlotState& hs = room.item_slots[t.hand_slot];
+        t.equipped_item_id = hs.known_id ? static_cast<std::int32_t>(hs.item_id) : -1;
+        t.equipped_weapon = hs.known_id ? item_name(t.equipped_item_id) : ("Slot #" + std::to_string(t.hand_slot));
+        t.equipped_ammo = hs.count;
+        if (!in_bag(t.hand_slot)) {
+            push_slot_view(t.hand_slot, true);
+        }
+    } else {
+        t.equipped_item_id = -1;
+        t.equipped_weapon = "Unarmed";
+        t.equipped_ammo = -1;
+    }
+}
+
+void WorldState::decode_char_msg(GameRoom& room, std::uint8_t player_slot, std::span<const std::uint8_t> msg) {
+    if (msg.size() < 4u || player_slot >= 4u) return;
+    RoomMember* member = nullptr;
+    for (auto& m : room.members) {
+        if (m.slot_index == player_slot) {
+            member = &m;
+            break;
+        }
+    }
+    if (!member) return;
+
+    const std::uint8_t kind = msg[0];
+    const std::uint8_t len = msg[1];
+    if (len < 4u || msg.size() < len) return;
+
+    LivePlayerTelemetry& t = member->telemetry;
+    t.active = true;
+    ++t.packets_decoded;
+    member->last_telemetry_ms = steady_millis();
+    if (t.inventory_slots.size() != 4u) t.inventory_slots.assign(4u, 0u);
+    if (t.pack_slots.size() != 4u) t.pack_slots.assign(4u, 0u);
+
+    const bool is_f2 = (room.game == GameTitle::File2);
+    switch (kind) {
+    case 1u: {
+        // Full actor state snapshot:
+        // - File 1 (0x0064C620, 0x2CB): f32 xyz (+0x08..+0x13), yaw (+0x14), hp (+0x16), status (+0x18),
+        //   handItem (+0x1C), room (+0x24), virus_stage (+0x27).
+        // - File 2 (0x0065D140, 0x2CB): s16 x (+0x08), s16 z (+0x0A), f32 y (+0x0C), yaw (+0x10), hp (+0x12),
+        //   status (+0x14), room (+0x18), virus_stage (+0x19), handItem (+0x1A).
+        if (!is_f2 && len >= 0x2Cu) {
+            t.action = msg[0x04];
+            t.pos_x = read_f32_le(&msg[0x08]);
+            t.pos_y = read_f32_le(&msg[0x0C]);
+            t.pos_z = read_f32_le(&msg[0x10]);
+            t.yaw = read_i16_le(&msg[0x14]);
+            t.hp = read_i16_le(&msg[0x16]);
+            t.status_flags = read_u32_le(&msg[0x18]);
+            t.hand_slot = msg[0x1C];
+            t.room_id = msg[0x24];
+            t.virus_stage = std::min<std::uint8_t>(msg[0x27], 3u);
+        } else if (is_f2 && len >= 0x26u) {
+            t.action = msg[0x04];
+            t.pos_x = static_cast<float>(read_i16_le(&msg[0x08]));
+            t.pos_z = static_cast<float>(read_i16_le(&msg[0x0A]));
+            t.pos_y = read_f32_le(&msg[0x0C]);
+            t.yaw = read_i16_le(&msg[0x10]);
+            t.hp = read_i16_le(&msg[0x12]);
+            t.status_flags = read_u32_le(&msg[0x14]);
+            t.room_id = msg[0x18];
+            t.virus_stage = std::min<std::uint8_t>(msg[0x19], 3u);
+            t.hand_slot = msg[0x1A];
+        }
+        break;
+    }
+    case 2u: {
+        // Compact movement + status + virus_stage update (F1: 0x18B, F2: 0x14B)
+        if (!is_f2 && len >= 0x17u) {
+            t.pos_x = read_f32_le(&msg[0x04]);
+            t.pos_y = read_f32_le(&msg[0x08]);
+            t.pos_z = read_f32_le(&msg[0x0C]);
+            t.status_flags = read_u32_le(&msg[0x10]);
+            t.yaw = read_i16_le(&msg[0x14]);
+            t.virus_stage = std::min<std::uint8_t>(msg[0x16], 3u);
+        } else if (is_f2 && len >= 0x13u) {
+            t.status_flags = read_u32_le(&msg[0x04]);
+            t.pos_x = static_cast<float>(read_i16_le(&msg[0x08]));
+            t.pos_z = static_cast<float>(read_i16_le(&msg[0x0A]));
+            t.pos_y = read_f32_le(&msg[0x0C]);
+            t.yaw = read_i16_le(&msg[0x10]);
+            t.virus_stage = std::min<std::uint8_t>(msg[0x12], 3u);
+        }
+        break;
+    }
+    case 5u: {
+        // Damage / hit reaction state (F1: 0x34B, F2: 0x38B)
+        if (!is_f2 && len >= 0x22u) {
+            t.action = msg[0x04];
+            t.pos_x = static_cast<float>(read_i16_le(&msg[0x08]));
+            t.pos_y = static_cast<float>(read_i16_le(&msg[0x0A]));
+            t.pos_z = static_cast<float>(read_i16_le(&msg[0x0C]));
+            t.yaw = read_i16_le(&msg[0x0E]);
+            t.hp = read_i16_le(&msg[0x10]);
+            t.room_id = msg[0x12];
+            t.status_flags = read_u32_le(&msg[0x14]);
+            t.virus_stage = std::min<std::uint8_t>(msg[0x21], 3u);
+        } else if (is_f2 && len >= 0x24u) {
+            t.action = msg[0x04];
+            t.pos_x = static_cast<float>(read_i16_le(&msg[0x08]));
+            t.pos_z = static_cast<float>(read_i16_le(&msg[0x0A]));
+            t.pos_y = read_f32_le(&msg[0x0C]);
+            t.yaw = read_i16_le(&msg[0x10]);
+            t.hp = read_i16_le(&msg[0x12]);
+            t.status_flags = read_u32_le(&msg[0x14]);
+            t.room_id = msg[0x18];
+            t.virus_stage = std::min<std::uint8_t>(msg[0x23], 3u);
+        }
+        break;
+    }
+    case 6u: {
+        // File 2 compact 8-byte hand-item update (+0x04 = handItem)
+        if (is_f2 && len == 8u) {
+            t.hand_slot = msg[0x04];
+        }
+        break;
+    }
+    case 10u: {
+        // Combine / reload + 4 main inventory slots (+0x06..+0x09 in both F1 [0x10B] and F2 [0x0CB])
+        if (len >= 0x0Au) {
+            for (std::size_t i = 0; i < 4u; ++i) t.inventory_slots[i] = msg[0x06u + i];
+        }
+        break;
+    }
+    case 11u: {
+        // Zombified player transformation (len = 0x14)
+        if (len >= 0x10u) {
+            t.zombified = true;
+            t.virus_stage = 3u;
+        }
+        break;
+    }
+    case 12u: {
+        // 4 main inventory slots (+0x04..+0x07)
+        if (len >= 8u) {
+            for (std::size_t i = 0; i < 4u; ++i) t.inventory_slots[i] = msg[0x04u + i];
+        }
+        break;
+    }
+    case 14u: {
+        // Status + HP delta (+0x04 u32 status, +0x08 s16 hp)
+        if (len >= 0x0Au) {
+            t.status_flags = read_u32_le(&msg[0x04]);
+            t.hp = read_i16_le(&msg[0x08]);
+        }
+        break;
+    }
+    case 15u: {
+        // 4 knapsack / special extraItems[1..4] slots (+0x04..+0x07)
+        if (len >= 8u) {
+            for (std::size_t i = 0; i < 4u; ++i) t.pack_slots[i] = msg[0x04u + i];
+        }
+        break;
+    }
+    default:
+        break;
+    }
+
+    refresh_member_derived_telemetry(room, *member);
+}
+
+void WorldState::inspect_mcsls_inner_frame(GameRoom& room,
+                                           std::uint8_t fallback_slot,
+                                           std::span<const std::uint8_t> inner_mcsls_frame) {
+    if (inner_mcsls_frame.size() < 2u) return;
+    const std::uint16_t hdr_le = read_u16_le(inner_mcsls_frame.data());
+    const std::uint8_t raw_slot = static_cast<std::uint8_t>((hdr_le >> 12) & 0x0Fu);
+    const std::size_t app_len = hdr_le & 0x0FFFu;
+    if (raw_slot == 0x0Fu || app_len == 0u || inner_mcsls_frame.size() < 2u + app_len) return;
+
+    const std::uint8_t sender_slot = (raw_slot < 4u) ? raw_slot : (fallback_slot & 0x03u);
+    ++room.mcsls_packets;
+
+    const auto app = inner_mcsls_frame.subspan(2u, app_len);
+    std::size_t off = 0;
+    while (off + 12u <= app.size()) {
+        const std::uint16_t chan = read_u16_le(&app[off]);
+        const std::uint8_t total_len = app[off + 3u];
+        if (chan == 0u || chan >= 10u || total_len < 12u) break;
+        const std::size_t padded = (static_cast<std::size_t>(total_len) + 3u) & ~std::size_t(3u);
+        if (off + total_len > app.size()) break;
+
+        const std::uint16_t to_id = read_u16_le(&app[off + 8u]);
+        const std::uint8_t flags_cid = app[off + 11u];
+        const std::span<const std::uint8_t> msg(&app[off + 12u], total_len - 12u);
+
+        auto find_member_slot = [&](std::uint8_t s) -> RoomMember* {
+            for (auto& m : room.members) {
+                if (m.slot_index == s) return &m;
+            }
+            return nullptr;
+        };
+
+        if ((flags_cid & 0x80u) != 0u) {
+            // Control-list packet (aq09.c -> sync_host_sub): msg[3] is sync_host_sub's d[0x0B].
+            const std::uint8_t pslot = (to_id >= 1u && to_id <= 4u) ? static_cast<std::uint8_t>(to_id - 1u) : sender_slot;
+            if (msg.size() >= 8u && msg[3] == 0u && msg[0] == 1u) {
+                // ItemMsg kind 1: player requests to pick up ground ItemSlot msg[4] in room msg[5]
+                const std::uint8_t item_slot = msg[4];
+                const std::uint8_t in_room = msg[5];
+                if (item_slot != 0u) {
+                    room.item_slots[item_slot].owner_slot = pslot;
+                }
+                if (RoomMember* m = find_member_slot(pslot)) {
+                    m->had_ground_pickup = true;
+                    m->telemetry.active = true;
+                    m->telemetry.room_id = in_room;
+                    m->last_telemetry_ms = steady_millis();
+                    refresh_member_derived_telemetry(room, *m);
+                }
+            } else if (msg.size() >= 11u && msg[3] == 4u && msg[4] == 2u) {
+                // Host room-owner table delta (emit_changed_room_owner_rows): [room_id, p0, p1, p2, p3] * count
+                const std::size_t mlen = std::min<std::size_t>(msg[1], msg.size());
+                for (std::size_t p = 6u; p + 5u <= mlen; p += 5u) {
+                    const std::uint8_t rid = msg[p];
+                    for (std::size_t k = 1u; k <= 4u; ++k) {
+                        const std::uint8_t pl = msg[p + k];
+                        if (pl < 4u) {
+                            if (RoomMember* m = find_member_slot(pl)) {
+                                m->telemetry.room_id = rid;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (chan >= 1u && chan <= 4u) {
+            const std::uint8_t pslot = static_cast<std::uint8_t>(chan - 1u);
+            if (msg.size() >= 4u && msg[0] == 0u) {
+                // Coalesced bundle of 4-byte-aligned CharMsg entries (flush_peer_message_accumulators)
+                const std::size_t bundle_end = std::min<std::size_t>(msg[1], msg.size());
+                std::size_t sub = 4u;
+                while (sub + 4u <= bundle_end) {
+                    const std::uint8_t slen = msg[sub + 1u];
+                    if (slen < 4u || sub + slen > bundle_end) break;
+                    decode_char_msg(room, pslot, msg.subspan(sub, slen));
+                    sub += (static_cast<std::size_t>(slen) + 3u) & ~std::size_t(3u);
+                }
+            } else if (msg.size() >= 4u) {
+                decode_char_msg(room, pslot, msg);
+            }
+        } else if (chan == 5u) {
+            // Net_RecvFlagMsg: type 9 = ItemSlot operation (op 0 = UseOne, 1/2/4 = consume/destroy, 3 = drop)
+            if (msg.size() >= 8u && msg[0] == 9u) {
+                const std::uint16_t slot = read_u16_le(&msg[4]);
+                const std::uint8_t who = msg[6];
+                const std::uint8_t op = msg[7];
+                if (slot > 0u && slot < 256u) {
+                    RoomItemSlotState& st = room.item_slots[slot];
+                    if (op == 0u) {
+                        ++st.uses_observed;
+                        if (st.count > 0) --st.count;
+                    } else if (op == 1u || op == 2u || op == 4u) {
+                        if (st.count > 0) st.count = 0;
+                        if (op == 2u || op == 4u) st.owner_slot = 0xFFu;
+                    } else if (op == 3u) {
+                        st.owner_slot = 0xFFu;
+                    }
+                    if (who < 4u) {
+                        if (RoomMember* m = find_member_slot(who)) {
+                            refresh_member_derived_telemetry(room, *m);
+                        }
+                    } else {
+                        for (auto& m : room.members) refresh_member_derived_telemetry(room, m);
+                    }
+                }
+            }
+        } else if (chan == 6u) {
+            // Scenario setup & lifecycle: msg 0 = RNG seed, msg 1 = player character/costume/NPC
+            if (msg.size() >= 8u && msg[0] == 0u) {
+                room.rng_seed = read_u16_le(&msg[6]);
+            } else if (msg.size() >= 8u && msg[0] == 1u) {
+                const std::uint8_t pslot = msg[4];
+                const std::uint8_t char_id = msg[5];
+                const std::uint8_t costume = msg[6];
+                const std::uint8_t npc_mdl = msg[7];
+                if (pslot < 4u) {
+                    if (RoomMember* m = find_member_slot(pslot)) {
+                        LivePlayerTelemetry& t = m->telemetry;
+                        t.active = true;
+                        ++t.packets_decoded;
+                        m->last_telemetry_ms = steady_millis();
+                        if (char_id < 8u) t.character_id = static_cast<std::int16_t>(char_id);
+                        t.costume = costume;
+                        t.npc_model = npc_mdl;
+                        t.max_hp = character_default_max_hp(t.character_id);
+                        if (t.hp <= 0) t.hp = t.max_hp;
+                        refresh_member_derived_telemetry(room, *m);
+                    }
+                }
+            }
+        } else if (chan == 7u) {
+            // Room transition & direct position messages
+            if (msg.size() >= 0x16u && msg[0] == 2u) {
+                const std::int16_t pslot = read_i16_le(&msg[0x14]);
+                if (pslot >= 0 && pslot < 4) {
+                    if (RoomMember* m = find_member_slot(static_cast<std::uint8_t>(pslot))) {
+                        m->telemetry.active = true;
+                        ++m->telemetry.packets_decoded;
+                        m->telemetry.pos_x = read_f32_le(&msg[0x04]);
+                        m->telemetry.pos_y = read_f32_le(&msg[0x08]);
+                        m->telemetry.pos_z = read_f32_le(&msg[0x0C]);
+                        m->telemetry.yaw = read_i16_le(&msg[0x10]);
+                        m->last_telemetry_ms = steady_millis();
+                        refresh_member_derived_telemetry(room, *m);
+                    }
+                }
+            } else if (msg.size() >= 8u && msg[0] == 4u && msg[4] == 0u) {
+                const std::uint8_t pslot = msg[5];
+                const std::uint8_t rid = msg[6];
+                if (pslot < 4u) {
+                    if (RoomMember* m = find_member_slot(pslot)) {
+                        m->telemetry.active = true;
+                        ++m->telemetry.packets_decoded;
+                        m->telemetry.room_id = rid;
+                        m->last_telemetry_ms = steady_millis();
+                        refresh_member_derived_telemetry(room, *m);
+                    }
+                }
+            }
+        }
+
+        if (padded == 0u || off + padded < off) break;
+        off += padded;
+    }
 }
 
 std::vector<std::vector<std::uint8_t>> WorldState::encode_inner_to_jp_frames(
@@ -676,6 +1370,9 @@ void WorldState::route_from_snap_mcsls(std::uint32_t room_oid,
         }
     }
 
+    // Passively decode live NETAQ telemetry without mutating inner_mcsls_frame.
+    inspect_mcsls_inner_frame(*room, sender_slot, inner_mcsls_frame);
+
     std::vector<std::vector<std::uint8_t>> jp_frames;
     bool built_jp = false;
 
@@ -723,7 +1420,7 @@ void WorldState::route_from_jp_mcsls(std::uint32_t room_oid,
         }
     }
 
-    // Check whether any SNAP UDP peers exist in this room; if none, zero translation overhead!
+    // Check whether any SNAP UDP peers exist in this room.
     bool any_snap = false;
     for (const auto& peer : room->members) {
         if (peer.user_id != sender_user_id && peer.transport == TransportKind::SnapUdp) {
@@ -731,10 +1428,9 @@ void WorldState::route_from_jp_mcsls(std::uint32_t room_oid,
             break;
         }
     }
-    if (!any_snap) return;
 
     // 2. Synthesize JP session barrier / ping replies on behalf of SNAP peers so JP mcsls enters MCSLS_ST_GAME cleanly.
-    if (tag == 0x90u && jp_outer_frame.size() >= 3 && sinks_.send_jp_tcp && sender_member->relay_conn_id != 0) {
+    if (any_snap && tag == 0x90u && jp_outer_frame.size() >= 3 && sinks_.send_jp_tcp && sender_member->relay_conn_id != 0) {
         const std::uint8_t flag = jp_outer_frame[2];
         const std::uint8_t reply_flag = (flag == 0u) ? 1u : flag;
         for (const auto& peer : room->members) {
@@ -745,7 +1441,7 @@ void WorldState::route_from_jp_mcsls(std::uint32_t room_oid,
         }
         return;
     }
-    if (tag == 0x20u && jp_outer_frame.size() >= 7 && sinks_.send_jp_tcp && sender_member->relay_conn_id != 0) {
+    if (any_snap && tag == 0x20u && jp_outer_frame.size() >= 7 && sinks_.send_jp_tcp && sender_member->relay_conn_id != 0) {
         for (const auto& peer : room->members) {
             if (peer.user_id != sender_user_id && peer.transport == TransportKind::SnapUdp) {
                 const std::uint8_t pong[8] = {
@@ -764,13 +1460,15 @@ void WorldState::route_from_jp_mcsls(std::uint32_t room_oid,
         return;
     }
 
-    // 3. Bridge JP keepalive (0xF0) & app-data (0x40/0x50/0x70/0x80) to SNAP UDP peers.
-    if (tag == 0xF0u && sinks_.send_snap_udp) {
-        std::uint8_t ka[2];
-        write_u16_le(ka, static_cast<std::uint16_t>((sender_slot & 0x0Fu) << 12));
-        for (const auto& peer : room->members) {
-            if (peer.user_id != sender_user_id && peer.transport == TransportKind::SnapUdp && peer.transport_conn_id != 0) {
-                sinks_.send_snap_udp(peer.transport_conn_id, sender_user_id, false, ka);
+    // 3. Bridge JP keepalive (0xF0) & app-data (0x40/0x50/0x70/0x80) to SNAP UDP peers + passive telemetry decoder.
+    if (tag == 0xF0u) {
+        if (any_snap && sinks_.send_snap_udp) {
+            std::uint8_t ka[2];
+            write_u16_le(ka, static_cast<std::uint16_t>((sender_slot & 0x0Fu) << 12));
+            for (const auto& peer : room->members) {
+                if (peer.user_id != sender_user_id && peer.transport == TransportKind::SnapUdp && peer.transport_conn_id != 0) {
+                    sinks_.send_snap_udp(peer.transport_conn_id, sender_user_id, false, ka);
+                }
             }
         }
         return;
@@ -807,11 +1505,14 @@ void WorldState::route_from_jp_mcsls(std::uint32_t room_oid,
             complete.assign(body.begin(), body.end());
         }
 
-        if (complete.size() >= 2 && sinks_.send_snap_udp) {
-            for (const auto& peer : room->members) {
-                if (peer.user_id != sender_user_id && peer.transport == TransportKind::SnapUdp &&
-                    peer.transport_conn_id != 0) {
-                    sinks_.send_snap_udp(peer.transport_conn_id, sender_user_id, true, complete);
+        if (complete.size() >= 2) {
+            inspect_mcsls_inner_frame(*room, sender_slot, complete);
+            if (any_snap && sinks_.send_snap_udp) {
+                for (const auto& peer : room->members) {
+                    if (peer.user_id != sender_user_id && peer.transport == TransportKind::SnapUdp &&
+                        peer.transport_conn_id != 0) {
+                        sinks_.send_snap_udp(peer.transport_conn_id, sender_user_id, true, complete);
+                    }
                 }
             }
         }

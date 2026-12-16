@@ -30,6 +30,8 @@ public:
 
     void send_mcsls_to_relay_conn(std::uint32_t relay_conn_id, std::span<const std::uint8_t> jp_wire_frame);
     std::vector<PlayerSessionView> active_players() const;
+    bool kick_user(std::uint32_t user_id);
+    void on_room_force_closed(std::uint32_t room_oid);
 
 private:
     struct LbsClient {

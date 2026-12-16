@@ -46,10 +46,25 @@ public:
     // Direct access to WorldState for administrative actions or test fixtures (guarded internally by mutex).
     AccountRecord* create_or_update_account(std::string_view username, std::string_view password);
     void set_top_infor(std::string f1, std::string f2);
+    bool kick_player(std::uint32_t user_id);
+    bool close_room(std::uint32_t room_oid);
+    bool set_account_banned(std::uint32_t user_id, bool banned);
+    bool delete_account(std::uint32_t user_id);
+    void clear_rankings(std::optional<GameTitle> game = std::nullopt);
+    bool seed_room_item_slot(std::uint32_t room_oid,
+                             std::uint8_t slot_index,
+                             std::uint16_t item_id,
+                             std::int16_t count);
 
 private:
     ServerSnapshot snapshot_locked() const;
     std::string status_json_locked() const;
+    bool kick_player_locked(std::uint32_t user_id);
+    bool close_room_locked(std::uint32_t room_oid);
+    HttpPortal::AdminApiResponse handle_admin_api_locked(std::string_view method,
+                                                         std::string_view path,
+                                                         std::string_view query,
+                                                         std::string_view body);
 
     ServerOptions opts_;
     LogCallback log_;

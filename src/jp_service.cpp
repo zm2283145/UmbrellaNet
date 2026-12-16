@@ -140,6 +140,63 @@ std::vector<PlayerSessionView> JpTitleService::active_players() const {
     return out;
 }
 
+bool JpTitleService::kick_user(std::uint32_t user_id) {
+    bool kicked = false;
+    std::vector<std::uint32_t> lbs_cids;
+    for (const auto& [cid, cli] : lbs_clients_) {
+        if (cli.user_id == user_id) lbs_cids.push_back(cid);
+    }
+    for (std::uint32_t cid : lbs_cids) {
+        auto it = lbs_clients_.find(cid);
+        if (it != lbs_clients_.end()) {
+            if (it->second.room_oid != 0) {
+                world_.leave_room(it->second.room_oid, user_id);
+                it->second.room_oid = 0;
+            }
+            lbs_tcp_.abort(cid);
+            lbs_clients_.erase(it);
+            kicked = true;
+        }
+    }
+
+    std::vector<std::uint32_t> gs_cids;
+    for (const auto& [cid, rc] : gs_clients_) {
+        if (rc.user_id == user_id) gs_cids.push_back(cid);
+    }
+    for (std::uint32_t cid : gs_cids) {
+        auto it = gs_clients_.find(cid);
+        if (it != gs_clients_.end()) {
+            if (it->second.room_oid != 0) {
+                world_.leave_room(it->second.room_oid, user_id);
+                it->second.room_oid = 0;
+            }
+            gs_tcp_.abort(cid);
+            gs_clients_.erase(it);
+            kicked = true;
+        }
+    }
+    user_last_gamesess_.erase(user_id);
+    return kicked;
+}
+
+void JpTitleService::on_room_force_closed(std::uint32_t room_oid) {
+    if (room_oid == 0) return;
+    for (auto& [cid, cli] : lbs_clients_) {
+        if (cli.room_oid == room_oid) {
+            cli.room_oid = 0;
+            cli.slot_id = 0;
+        }
+    }
+    std::vector<std::uint32_t> gs_cids;
+    for (const auto& [cid, rc] : gs_clients_) {
+        if (rc.room_oid == room_oid) gs_cids.push_back(cid);
+    }
+    for (std::uint32_t cid : gs_cids) {
+        gs_tcp_.abort(cid);
+        gs_clients_.erase(cid);
+    }
+}
+
 // --- cnLBS Lobby ---
 
 void JpTitleService::on_lbs_connect(std::uint32_t conn_id, std::uint32_t peer_ip) {
@@ -322,7 +379,8 @@ void JpTitleService::handle_lbs_packet(LbsClient& cli,
                 cli.username = acc->username;
             }
         }
-        if (cli.user_id == 0) {
+        const AccountRecord* acc_chk = (cli.user_id != 0) ? world_.find_account_by_id(cli.user_id) : nullptr;
+        if (cli.user_id == 0 || (acc_chk && acc_chk->banned)) {
             lbs_tcp_.close_after_write(cli.conn_id);
             return;
         }

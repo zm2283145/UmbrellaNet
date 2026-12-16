@@ -255,6 +255,51 @@ std::vector<PlayerSessionView> SnapService::active_players(GameTitle game) const
     return out;
 }
 
+bool SnapService::kick_user(std::uint32_t user_id) {
+    SnapSession* s = find_session_by_user(user_id);
+    if (!s) return false;
+    const std::uint32_t sid = s->session_id;
+    const std::uint32_t old_rm = s->current_room_oid;
+
+    // Notify SNAP client of session logout/termination (cmd 0x02 async push) before erasing
+    const std::uint32_t ex[1] = {0u};
+    send_async_reply(*s, kFlagChanScope, 0u, 0x02u, ex);
+    sessions_.erase(sid);
+
+    if (old_rm != 0) {
+        std::vector<std::uint32_t> notify_uids;
+        if (const GameRoom* rm = world_.find_room_by_oid(old_rm)) {
+            for (const auto& m : rm->members) {
+                if (m.user_id != user_id && m.transport == TransportKind::SnapUdp) {
+                    notify_uids.push_back(m.user_id);
+                }
+            }
+        }
+        world_.leave_room(old_rm, user_id);
+        std::vector<std::uint8_t> left4;
+        append_u32_be(left4, user_id);
+        for (std::uint32_t uid : notify_uids) {
+            if (SnapSession* ps = find_session_by_user(uid)) {
+                send_reliable(*ps, 0u, 0u, 0x07u, user_id, left4);
+            }
+        }
+    }
+    return true;
+}
+
+void SnapService::on_room_force_closed(std::uint32_t room_oid) {
+    if (room_oid == 0) return;
+    std::vector<std::uint8_t> push_destroy;
+    append_u32_be(push_destroy, room_oid);
+    for (auto& [sid, s] : sessions_) {
+        if (s.current_room_oid == room_oid) {
+            s.current_room_oid = 0;
+            s.in_game = false;
+            send_reliable(s, 0u, 0u, 0x05u, s.user_id, push_destroy);
+        }
+    }
+}
+
 SnapService::SnapSession* SnapService::find_session_by_user(std::uint32_t user_id) {
     for (auto& [sid, s] : sessions_) {
         if (s.user_id == user_id) return &s;
@@ -503,7 +548,7 @@ void SnapService::handle_auth_request(std::uint32_t peer_ip, std::uint16_t peer_
         }
     }
 
-    if (!acc) {
+    if (!acc || acc->banned) {
         // Send cmd 0x2E Auth Error (err_code = 0x13)
         std::vector<std::uint8_t> err_body;
         append_u16_be(err_body, udp_.port());
@@ -705,7 +750,7 @@ void SnapService::handle_ticket_login(std::uint32_t peer_ip, std::uint16_t peer_
     pending_tickets_.erase(tit);
 
     AccountRecord* acc = world_.find_account_by_id(pending.user_id);
-    if (!acc) return;
+    if (!acc || acc->banned) return;
     if (has_init_profile) acc->profile = init_profile;
 
     // Remove any stale session for the same user_id

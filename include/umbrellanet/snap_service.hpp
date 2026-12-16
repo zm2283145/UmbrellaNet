@@ -34,6 +34,8 @@ public:
                                std::span<const std::uint8_t> inner_mcsls_frame);
 
     std::vector<PlayerSessionView> active_players(GameTitle game) const;
+    bool kick_user(std::uint32_t user_id);
+    void on_room_force_closed(std::uint32_t room_oid);
 
     // Packet framing helpers exposed for unit/integration tests.
     struct WirePacket {

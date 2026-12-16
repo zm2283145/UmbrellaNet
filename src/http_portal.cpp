@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "umbrellanet/http_portal.hpp"
+#include "umbrellanet/admin_ui_html.hpp"
 #include "umbrellanet/reweb_bg.hpp"
 
 #include <algorithm>
@@ -103,10 +104,12 @@ std::string html_escape(std::string_view s) {
 HttpPortal::HttpPortal(const ServerOptions& opts,
                        WorldState& world,
                        StatusJsonProvider status_provider,
-                       LogCallback log)
+                       LogCallback log,
+                       AdminApiHandler admin_handler)
     : opts_(opts),
       world_(world),
       status_provider_(std::move(status_provider)),
+      admin_handler_(std::move(admin_handler)),
       log_(std::move(log)),
       f1_lbs_port_(opts.f1_lbs_tcp_port),
       f2_lbs_port_(opts.f2_lbs_tcp_port) {}
@@ -145,6 +148,8 @@ void HttpPortal::on_data(std::uint32_t conn_id, std::span<const std::uint8_t> by
     std::size_t content_len = 0;
     std::string host_hdr;
     std::string user_agent;
+    std::string auth_hdr;
+    std::string admin_tok_hdr;
 
     std::istringstream iss(hc.rx.substr(0, hdr_end));
     std::string req_line;
@@ -167,6 +172,10 @@ void HttpPortal::on_data(std::uint32_t conn_id, std::span<const std::uint8_t> by
             host_hdr = val;
         } else if (key == "user-agent") {
             user_agent = val;
+        } else if (key == "authorization") {
+            auth_hdr = val;
+        } else if (key == "x-admin-token") {
+            admin_tok_hdr = val;
         }
     }
 
@@ -183,7 +192,40 @@ void HttpPortal::on_data(std::uint32_t conn_id, std::span<const std::uint8_t> by
     const std::string method = req_line.substr(0, sp1);
     const std::string target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
     const std::string body = hc.rx.substr(hdr_end + 4u, content_len);
-    dispatch_request(conn_id, method, target, host_hdr, user_agent, body);
+    dispatch_request(conn_id, method, target, host_hdr, user_agent, auth_hdr, admin_tok_hdr, body);
+}
+
+bool HttpPortal::is_admin_authorized(std::string_view query,
+                                     std::string_view auth_hdr,
+                                     std::string_view admin_tok_hdr) const {
+    if (opts_.admin_token.empty()) return true;
+
+    auto ct_eq = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        unsigned char diff = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+        }
+        return diff == 0;
+    };
+
+    if (!admin_tok_hdr.empty() && ct_eq(trim_ascii(admin_tok_hdr), opts_.admin_token)) {
+        return true;
+    }
+    if (auth_hdr.size() > 7u) {
+        std::string pfx(auth_hdr.substr(0, 7u));
+        for (char& c : pfx) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (pfx == "bearer " && ct_eq(trim_ascii(auth_hdr.substr(7u)), opts_.admin_token)) {
+            return true;
+        }
+    }
+    if (!query.empty()) {
+        auto kv = parse_form_kv(query);
+        if (auto it = kv.find("token"); it != kv.end() && ct_eq(it->second, opts_.admin_token)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void HttpPortal::send_http(std::uint32_t conn_id,
@@ -208,6 +250,8 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
                                   std::string_view target,
                                   std::string_view /*host_hdr*/,
                                   std::string_view user_agent,
+                                  std::string_view auth_hdr,
+                                  std::string_view admin_tok_hdr,
                                   std::string_view body) {
     const std::size_t qpos = target.find('?');
     const std::string_view path = (qpos == std::string_view::npos) ? target : target.substr(0, qpos);
@@ -227,6 +271,27 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
     if (path == "/api/status") {
         const std::string json = status_provider_ ? status_provider_() : "{}";
         send_http(conn_id, 200, "OK", "application/json", json, ps2_http10);
+        return;
+    }
+    if (path == "/admin" || path == "/admin/") {
+        send_http(conn_id, 200, "OK", "text/html; charset=utf-8", kAdminDashboardHtml, false);
+        return;
+    }
+    if (path.starts_with("/api/admin/")) {
+        if (!is_admin_authorized(query, auth_hdr, admin_tok_hdr)) {
+            send_http(conn_id, 401, "Unauthorized", "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}\n", false);
+            return;
+        }
+        if (!admin_handler_) {
+            send_http(conn_id, 501, "Not Implemented", "application/json", "{\"ok\":false,\"error\":\"admin_unavailable\"}\n", false);
+            return;
+        }
+        const AdminApiResponse resp = admin_handler_(method, path, query, body);
+        const char* st_txt = (resp.status_code == 200)   ? "OK"
+                             : (resp.status_code == 400) ? "Bad Request"
+                             : (resp.status_code == 404) ? "Not Found"
+                                                         : "Error";
+        send_http(conn_id, resp.status_code, st_txt, "application/json", resp.body, false);
         return;
     }
 
@@ -277,6 +342,18 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
                       "<BODY BGCOLOR=\"#000000\" TEXT=\"#FF6666\" LINK=\"#66CCFF\"><CENTER>"
                       "<P>Enter a valid ASCII User ID (1-14 chars, no spaces) and Password (1-14 chars).</P>"
                       "<P><A HREF=\"/reweb/index.jsp\">Back</A></P>"
+                      "<P><A HREF=\"AMUSA_MENU_BACK\">Return to Menu</A></P>"
+                      "</CENTER></BODY></HTML>",
+                      true);
+            return;
+        }
+        if (const AccountRecord* existing = world_.find_account_by_name(user); existing && existing->banned) {
+            send_http(conn_id,
+                      200,
+                      "OK",
+                      "text/html",
+                      "<HTML><BODY BGCOLOR=\"#000000\" TEXT=\"#FF6666\" LINK=\"#66CCFF\"><CENTER>"
+                      "<P>This account has been suspended by an administrator.</P>"
                       "<P><A HREF=\"AMUSA_MENU_BACK\">Return to Menu</A></P>"
                       "</CENTER></BODY></HTML>",
                       true);

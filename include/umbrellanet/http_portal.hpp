@@ -15,15 +15,26 @@ namespace umbrellanet {
 // HTTP/1.0 & HTTP/1.1 Portal serving:
 // - US/PAL in-game mini-browser (/reweb/index.jsp, /reweb/register)
 // - JP KDDI MMBB CRS portal (/00000002/CRS-*.jsp for File 1, /00000010/CRS-*.jsp for File 2)
+// - Standalone Web Admin Dashboard (/admin) & JSON Admin API (/api/admin/*)
 // - /api/status JSON & /healthz
 class HttpPortal {
 public:
     using StatusJsonProvider = std::function<std::string()>;
+    struct AdminApiResponse {
+        int status_code = 200;
+        std::string body = "{\"ok\":true}";
+    };
+    using AdminApiHandler = std::function<AdminApiResponse(
+        std::string_view method,
+        std::string_view path,
+        std::string_view query,
+        std::string_view body)>;
 
     HttpPortal(const ServerOptions& opts,
                WorldState& world,
                StatusJsonProvider status_provider,
-               LogCallback log);
+               LogCallback log,
+               AdminApiHandler admin_handler = {});
 
     bool start(std::uint32_t bind_ip_host, std::uint16_t port, std::string* error = nullptr);
     void stop();
@@ -47,7 +58,12 @@ private:
                           std::string_view target,
                           std::string_view host_hdr,
                           std::string_view user_agent,
+                          std::string_view auth_hdr,
+                          std::string_view admin_tok_hdr,
                           std::string_view body);
+    bool is_admin_authorized(std::string_view query,
+                             std::string_view auth_hdr,
+                             std::string_view admin_tok_hdr) const;
     void send_http(std::uint32_t conn_id,
                    int status_code,
                    std::string_view status_text,
@@ -58,6 +74,7 @@ private:
     const ServerOptions& opts_;
     WorldState& world_;
     StatusJsonProvider status_provider_;
+    AdminApiHandler admin_handler_;
     LogCallback log_;
     TcpListener tcp_;
     std::uint16_t f1_lbs_port_ = 8300;
