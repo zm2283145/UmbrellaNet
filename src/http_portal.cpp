@@ -273,8 +273,14 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
         send_http(conn_id, 200, "OK", "application/json", json, ps2_http10);
         return;
     }
+    if (path == "/players" || path == "/players/") {
+        const std::string html = build_players_dashboard_html();
+        send_http(conn_id, 200, "OK", "text/html; charset=utf-8", html, false);
+        return;
+    }
     if (path == "/admin" || path == "/admin/") {
-        send_http(conn_id, 200, "OK", "text/html; charset=utf-8", kAdminDashboardHtml, false);
+        const std::string html = build_admin_dashboard_html();
+        send_http(conn_id, 200, "OK", "text/html; charset=utf-8", html, false);
         return;
     }
     if (path.starts_with("/api/admin/")) {

@@ -472,7 +472,34 @@ struct SnapClientHelper {
         session_id = read_u32_be(r29[0].payload.data() + 8u);
         last_srv_seq = r29[0].seq;
         has_srv_seq = true;
+        send_ack(last_srv_seq);
         REQUIRE(session_id != 0);
+    }
+
+    void send_ack(std::uint32_t seq_to_ack) {
+        SnapService::WirePacket ack{};
+        ack.flags = 0x4000u | 0x2000u;  // kFlagAck | kFlagUnrelNoAck
+        ack.cmd = 0x00u;
+        ack.session_id = session_id;
+        ack.ack = seq_to_ack;
+        const SnapService::WirePacket arr[1] = {ack};
+        (void)udp.send_to(srv_ip, srv_port, SnapService::serialize_datagram(arr));
+    }
+
+    SnapService::WirePacket recv_push(int timeout_ms = 2000) {
+        for (int tries = 0; tries < 8; ++tries) {
+            auto resp = recv_snap_packets(udp, timeout_ms);
+            for (const auto& rp : resp) {
+                if ((rp.flags & 0x8000u) != 0u) {
+                    send_ack(rp.seq);
+                    if (has_srv_seq && rp.seq <= last_srv_seq) continue;
+                    last_srv_seq = rp.seq;
+                    has_srv_seq = true;
+                }
+                return rp;
+            }
+        }
+        throw std::runtime_error("Exceeded duplicate retries in recv_push");
     }
 
     SnapService::WirePacket call_reliable(std::uint16_t base_flags,
@@ -488,17 +515,7 @@ struct SnapClientHelper {
         p.payload.assign(body.begin(), body.end());
         const SnapService::WirePacket arr[1] = {p};
         REQUIRE(udp.send_to(srv_ip, srv_port, SnapService::serialize_datagram(arr)));
-        for (;;) {
-            auto resp = recv_snap_packets(udp);
-            for (const auto& rp : resp) {
-                if ((rp.flags & 0x8000u) != 0u) {
-                    if (has_srv_seq && rp.seq <= last_srv_seq) continue;  // skip duplicate retransmit
-                    last_srv_seq = rp.seq;
-                    has_srv_seq = true;
-                }
-                return rp;
-            }
-        }
+        return recv_push();
     }
 };
 
@@ -1479,8 +1496,8 @@ void test_end_to_end_server_and_cross_region_bridge() {
             aports.http_port, "POST", "/api/admin/rooms/close", "{\"room_oid\":" + std::to_string(w_roid) + "}", auth_hdr);
         REQUIRE(cl_rm.find("\"closed\":true") != std::string::npos);
         REQUIRE(adm_srv.snapshot().reobf1.open_rooms == 0u);
-        const auto push_rm = recv_snap_packets(w_cli.udp);
-        REQUIRE(push_rm[0].cmd == 0x05u);
+        const auto push_rm = w_cli.recv_push();
+        REQUIRE(push_rm.cmd == 0x05u);
 
         // Ban wesker via /api/admin/accounts -> kicks active SNAP session immediately & blocks re-login!
         const std::string ban_r = http_request(aports.http_port,
@@ -1517,7 +1534,206 @@ void test_end_to_end_server_and_cross_region_bridge() {
         const std::string ov2 = http_request(aports.http_port, "GET", "/api/admin/overview", "", auth_hdr);
         REQUIRE(ov2.find("MAINTENANCE AT 22:00") != std::string::npos);
 
+        // Public GET /players works WITHOUT admin token even when admin_token is configured!
+        const std::string pl_ui = http_request(aports.http_port, "GET", "/players");
+        REQUIRE(pl_ui.find("200 OK") != std::string::npos);
+        REQUIRE(pl_ui.find("File #1 online") != std::string::npos);
+        REQUIRE(pl_ui.find("crtScannerSweep") != std::string::npos);
+        REQUIRE(pl_ui.find("live-ecg") != std::string::npos);
+        REQUIRE(pl_ui.find("Quit while downed") != std::string::npos);
+        REQUIRE(pl_ui.find("Free seat") != std::string::npos);
+        REQUIRE(pl_ui.find("STARTS IN") != std::string::npos);
+
         adm_srv.stop();
+    }
+
+    // 11. Verify Stage 1 Map Item Tracking, Room Name Lookup, Personal Gear, F2 Max-HP Scaling, & Departed Slots:
+    {
+        // 11a. Room Name Lookup across File 1 & File 2 + fallback
+        REQUIRE(WorldState::room_name(GameTitle::File1, 1u, 1u) == "J's BAR");
+        REQUIRE(WorldState::room_name(GameTitle::File1, 1u, 7u) == "Drawing room");
+        REQUIRE(WorldState::room_name(GameTitle::File1, 2u, 1u) == "Underground tunnel");  // Lobby 2 -> r035 BFP
+        REQUIRE(WorldState::room_name(GameTitle::File1, 3u, 6u) == "Doctors' station");    // Lobby 3 -> r028 The Hive
+        REQUIRE(WorldState::room_name(GameTitle::File2, 1u, 1u) == "Elephant Restaurant"); // Lobby 1 -> r040 Wild Things
+        REQUIRE(WorldState::room_name(GameTitle::File2, 4u, 1u) == "Main Hall");           // Lobby 4 -> r015 Desperate Times
+        REQUIRE(WorldState::room_name(GameTitle::File2, 4u, 250u) == "Room 250");
+
+        // 11b. Character Max-HP & File 2 D_00728450 handicap scaling
+        REQUIRE(WorldState::character_default_max_hp(6, GameTitle::File1, 0) == 1300);  // Yoko
+        REQUIRE(WorldState::character_default_max_hp(1, GameTitle::File1, 0) == 3000);  // Mark
+        REQUIRE(WorldState::character_default_max_hp(6, GameTitle::File2, 2) == 650);   // Yoko 0.5x
+        REQUIRE(WorldState::character_default_max_hp(1, GameTitle::File2, 2) == 1500);  // Mark 0.5x
+
+        // 11c. Automatic Item_LoadPlacesOnline seeding via Channel 6 rng_seed + Herb Combine + Departed/Fallen slots
+        ServerOptions sopts;
+        sopts.bind_ip = "127.0.0.1";
+        sopts.public_ip = "127.0.0.1";
+        sopts.http_port = 0;
+        sopts.app01_tcp_port = 0;
+        sopts.snap_udp_port = 0;
+        sopts.f1_lbs_tcp_port = 0;
+        sopts.f1_gs_tcp_port = 0;
+        sopts.f2_lbs_tcp_port = 0;
+        sopts.f2_gs_tcp_port = 0;
+
+        UmbrellaNetServer srv(sopts);
+        std::string serr;
+        REQUIRE(srv.start_background(&serr));
+        const auto sp = srv.bound_ports();
+
+        SnapClientHelper c_mark, c_alyssa, c_cindy;
+        c_mark.open(sp.snap_udp_port);
+        c_alyssa.open(sp.snap_udp_port);
+        c_cindy.open(sp.snap_udp_port);
+        c_mark.login("mark1@cei-auth", "pw1", 0x0000CAE0u);
+        c_alyssa.login("alyssa1@cei-auth", "pw2", 0x0000CAE0u);
+        c_cindy.login("cindy1@cei-auth", "pw3", 0x0000CAE0u);
+
+        std::vector<std::uint8_t> q_f01 = {0, 0, 0, 1, 1, 0, 0, 0, 'N', 'A', 'M', 'E', 0x41u};
+        q_f01.resize(q_f01.size() + 16u, 0u);
+        std::memcpy(q_f01.data() + q_f01.size() - 16u, "obmf01", 6u);
+        const auto rf = c_mark.call_reliable(0x1000u, 0x48u, q_f01);
+        const std::uint32_t ch_oid = read_u32_be(rf.payload.data() + 12u + 0x20u);
+
+        std::vector<std::uint8_t> jf;
+        append_u32_be(jf, ch_oid);
+        REQUIRE(c_mark.call_reliable(0x1000u, 0x06u, jf).cmd == 0x28u);
+        REQUIRE(c_alyssa.call_reliable(0x1000u, 0x06u, jf).cmd == 0x28u);
+        REQUIRE(c_cindy.call_reliable(0x1000u, 0x06u, jf).cmd == 0x28u);
+
+        std::vector<std::uint8_t> cr(44u, 0u);
+        std::memcpy(cr.data(), "OUTBREAK CRT", 12u);
+        write_u32_be(cr.data() + 0x10u, 4u);
+        write_u32_be(cr.data() + 0x24u, 1u);
+        // Easy difficulty (0), Scenario 1 (Outbreak): ((1 | (0 << 10)) << 1)
+        write_u32_be(cr.data() + 0x28u, 2u);
+        const auto r_cr = c_mark.call_reliable(0x1000u, 0x04u, cr);
+        const std::uint32_t rm_oid = read_u32_be(r_cr.payload.data() + 4u);
+
+        std::vector<std::uint8_t> jr(24u, 0u);
+        write_u32_be(jr.data(), rm_oid);
+        REQUIRE(c_alyssa.call_reliable(0u, 0x06u, jr).cmd == 0x28u);
+        (void)c_mark.recv_push();
+        REQUIRE(c_cindy.call_reliable(0u, 0x06u, jr).cmd == 0x28u);
+        (void)c_mark.recv_push();
+        (void)c_alyssa.recv_push();
+
+        const std::uint8_t en1[4] = {0, 0, 0, 1};
+        REQUIRE(c_mark.call_reliable(0u, 0x0Du, en1).cmd == 0x28u);
+        (void)c_alyssa.recv_push();
+        (void)c_cindy.recv_push();
+
+        auto append_aqpkt = [](std::vector<std::uint8_t>& app,
+                               std::uint16_t chan,
+                               std::span<const std::uint8_t> msg) {
+            const std::uint8_t total_len = static_cast<std::uint8_t>(12u + msg.size());
+            const std::size_t padded = (static_cast<std::size_t>(total_len) + 3u) & ~std::size_t(3u);
+            const std::size_t base = app.size();
+            app.resize(base + padded, 0u);
+            write_u16_le(app.data() + base + 0u, chan);
+            app[base + 2u] = 4u;
+            app[base + 3u] = total_len;
+            write_u16_le(app.data() + base + 8u, chan);
+            app[base + 10u] = msg[0];
+            app[base + 11u] = 0u;
+            std::memcpy(app.data() + base + 12u, msg.data(), msg.size());
+        };
+
+        // Seed two herb slots (200 = Green Herb 0x12C, 201 = Red Herb 0x12E) to verify kind-10 combine -> G+R (0x131),
+        // while leaving slot 1 UNSEEDED manually so Channel 6 msg 0 (rng_seed = 0x1234) populates it from ITEM00100_TBL!
+        REQUIRE(srv.seed_room_item_slot(rm_oid, 200u, 0x12Cu, 1));
+        REQUIRE(srv.seed_room_item_slot(rm_oid, 201u, 0x12Eu, 1));
+
+        std::vector<std::uint8_t> app;
+        // Chan 6 msg 0: rng_seed = 0x1234 -> populates Outbreak online item table (slot 1 = First Aid Spray 0x135!)
+        const std::uint8_t m_seed[8] = {0u, 8u, 0u, 0u, 0u, 0u, 0x34u, 0x12u};
+        // Chan 6 msg 1: slot 0 = Mark (char=1), slot 1 = Alyssa (char=5), slot 2 = Cindy (char=7)
+        const std::uint8_t m_c0[8] = {1u, 8u, 0u, 0u, 0u, 1u, 0u, 0u};
+        const std::uint8_t m_c1[8] = {1u, 8u, 0u, 0u, 1u, 5u, 0u, 0u};
+        const std::uint8_t m_c2[8] = {1u, 8u, 0u, 0u, 2u, 7u, 0u, 0u};
+        append_aqpkt(app, 6u, m_seed);
+        append_aqpkt(app, 6u, m_c0);
+        append_aqpkt(app, 6u, m_c1);
+        append_aqpkt(app, 6u, m_c2);
+
+        // Mark (chan 1): combines Green+Red (200+201 -> 0x131 Mixed Herb G+R) and carries [slot 1 (First Aid Spray), 200, 250 (unknown), 0] in Room #1 ("J's BAR") at full 3000 HP!
+        const std::uint8_t cm10_mark[16] = {10u, 16u, 0u, 0u, 200u, 201u, 1u, 200u, 250u, 0u, 0, 0, 0, 0, 0, 0};
+        std::vector<std::uint8_t> cm1_mark(0x2Cu, 0u);
+        cm1_mark[0] = 1u;
+        cm1_mark[1] = 0x2Cu;
+        write_u16_le(cm1_mark.data() + 0x16u, 3000u);  // Full Mark HP = 3000/3000!
+        cm1_mark[0x24u] = 1u;                          // Room #1 -> "J's BAR"!
+        append_aqpkt(app, 1u, cm10_mark);
+        append_aqpkt(app, 1u, cm1_mark);
+
+        // Alyssa (chan 2): downed (status = 0x120, HP = 400) -> will quit while downed!
+        const std::uint8_t cm14_alyssa[12] = {14u, 12u, 0u, 0u, 0x20u, 0x01u, 0u, 0u, 0x90u, 0x01u, 0u, 0u};
+        append_aqpkt(app, 2u, cm14_alyssa);
+
+        // Cindy (chan 3): died (status = 0x20, HP = 0)!
+        const std::uint8_t cm14_cindy[12] = {14u, 12u, 0u, 0u, 0x20u, 0x00u, 0u, 0u, 0x00u, 0x00u, 0u, 0u};
+        append_aqpkt(app, 3u, cm14_cindy);
+
+        std::vector<std::uint8_t> inner(2u + app.size());
+        write_u16_le(inner.data(), static_cast<std::uint16_t>(app.size()));
+        std::memcpy(inner.data() + 2u, app.data(), app.size());
+
+        SnapService::WirePacket tx{};
+        tx.flags = 0xA000u;
+        tx.cmd = 0x0Fu;
+        tx.session_id = c_mark.session_id;
+        tx.seq = c_mark.rel_seq++;
+        tx.payload = inner;
+        const SnapService::WirePacket arr_tx[1] = {tx};
+        REQUIRE(c_mark.udp.send_to(c_mark.srv_ip, c_mark.srv_port, SnapService::serialize_datagram(arr_tx)));
+        (void)c_alyssa.recv_push();
+        (void)c_cindy.recv_push();
+
+        // Alyssa leaves room while downed -> must record departed_members with depart_reason == "quit_downed"!
+        REQUIRE(c_alyssa.call_reliable(0u, 0x07u, {}).cmd == 0x28u);
+
+        const auto snap = srv.snapshot();
+        REQUIRE(snap.reobf1.rooms.size() == 1u);
+        const auto& rm = snap.reobf1.rooms[0];
+        REQUIRE(rm.cur_players == 2u && rm.launched_players == 3u);
+        REQUIRE(rm.departed_members.size() == 1u);
+        REQUIRE(rm.departed_members[0].depart_reason == "quit_downed");
+        REQUIRE(rm.departed_members[0].telemetry.personal_item_icon == "personal_alyssa");
+
+        // Check Mark (slot 0) & Cindy (slot 2)
+        const RoomMemberSummary* mark_s = nullptr;
+        const RoomMemberSummary* cindy_s = nullptr;
+        for (const auto& m : rm.members) {
+            if (m.slot_index == 0u) mark_s = &m;
+            if (m.slot_index == 2u) cindy_s = &m;
+        }
+        REQUIRE(mark_s != nullptr && cindy_s != nullptr);
+        REQUIRE(mark_s->telemetry.hp == 3000 && mark_s->telemetry.max_hp == 3000 && mark_s->telemetry.condition == "Fine");
+        REQUIRE(mark_s->telemetry.room_name == "J's BAR");
+        REQUIRE(mark_s->telemetry.personal_item_id == 0x191 && mark_s->telemetry.personal_item_icon == "personal_mark");
+        REQUIRE(mark_s->telemetry.items.size() == 4u);
+        // Slot 0 of Mark's inventory came from ITEM00100_TBL[spot 1] = First Aid Spray (0x135) with zero manual seed!
+        REQUIRE(mark_s->telemetry.items[0].item_id == 0x135 && mark_s->telemetry.items[0].item_name == "First Aid Spray");
+        REQUIRE(mark_s->telemetry.items[0].item_category == "aid_spray");
+        // Slot 1 of Mark's inventory was combined Green + Red -> Mixed Herb (G+R) (0x131)!
+        REQUIRE(mark_s->telemetry.items[1].item_id == 0x131 && mark_s->telemetry.items[1].item_category == "herb_mixed");
+        // Unseeded slot 250 -> clean "Unknown Item" (never "Slot #250")!
+        REQUIRE(mark_s->telemetry.items[2].item_name == "Unknown Item" && mark_s->telemetry.items[2].item_category == "unknown");
+        // Empty 4th slot -> "empty"
+        REQUIRE(mark_s->telemetry.items[3].item_category == "empty");
+
+        // Cindy died -> depart_reason == "died", personal_cindy Herb Case!
+        REQUIRE(cindy_s->telemetry.dead && cindy_s->depart_reason == "died");
+        REQUIRE(cindy_s->telemetry.personal_item_id == 0x19D && cindy_s->telemetry.personal_item_icon == "personal_cindy");
+
+        // Verify /api/status JSON exposes all Stage 2 fields for OpenMedius!
+        const std::string st_json = http_request(sp.http_port, "GET", "/api/status");
+        REQUIRE(st_json.find("\"room_name\":\"J's BAR\"") != std::string::npos);
+        REQUIRE(st_json.find("\"item_name\":\"First Aid Spray\"") != std::string::npos);
+        REQUIRE(st_json.find("\"depart_reason\":\"quit_downed\"") != std::string::npos);
+        REQUIRE(st_json.find("\"personal_item_icon\":\"personal_mark\"") != std::string::npos);
+
+        srv.stop();
     }
 }
 

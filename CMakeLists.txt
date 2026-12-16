@@ -25,6 +25,7 @@ endif()
 add_library(umbrellanet STATIC
     src/crypto.cpp
     src/net_io.cpp
+    src/scenario_data.cpp
     src/world_state.cpp
     src/app01_gate.cpp
     src/snap_service.cpp

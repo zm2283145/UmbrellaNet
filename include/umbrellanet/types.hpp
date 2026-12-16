@@ -99,9 +99,10 @@ struct BoundPorts {
 };
 
 struct InventorySlotTelemetry {
-    std::uint8_t slot_index = 0;     // 1..255 in D_003967D0
-    std::int32_t item_id = -1;       // ItemId (0x00..0x1C8+) when known, -1 if unseeded ground pickup
-    std::string item_name;           // e.g. "Kevin's .45 Auto", "Handgun", "First Aid Spray", or "Slot #12"
+    std::uint8_t slot_index = 0;     // 1..255 in D_003967D0 (0 = empty)
+    std::int32_t item_id = -1;       // ItemId (0x00..0x1C8+) when known, -1 if unseeded
+    std::string item_name;           // e.g. "Kevin's .45 Auto", "Handgun", "First Aid Spray", or "Unknown Item"
+    std::string item_category = "empty";  // Vector icon category key ("handgun", "shotgun", "herb_green", etc.)
     std::int16_t count = -1;         // Remaining ammo / stack count when known (-1 if unknown)
     std::int16_t uses_observed = 0;  // Shots / uses observed over Channel 5 op 0
     bool equipped = false;
@@ -116,6 +117,7 @@ struct LivePlayerTelemetry {
     std::uint8_t npc_model = 0;      // 0 = main character, >0 = NPC skin (model + 1)
     std::string character_name;      // e.g. "Kevin Ryman", "Yoko Suzuki", "NPC #12"
     std::uint16_t room_id = 0;       // Current scenario room ID (unk1E2)
+    std::string room_name = "Waiting Room";  // e.g. "J's BAR", "Rooftop", "Main Hall"
     float pos_x = 0.0f;
     float pos_y = 0.0f;
     float pos_z = 0.0f;
@@ -137,10 +139,17 @@ struct LivePlayerTelemetry {
     std::uint8_t hand_slot = 0;      // ItemSlot index in hand (0 or 0xFF = unarmed)
     std::int32_t equipped_item_id = -1;
     std::string equipped_weapon = "Unarmed";
+    std::string equipped_category = "unarmed";
     std::int16_t equipped_ammo = -1;
-    std::vector<std::uint8_t> inventory_slots;  // 4 main slots
-    std::vector<std::uint8_t> pack_slots;       // 4 knapsack / special slots
-    std::vector<InventorySlotTelemetry> items;
+    std::int32_t personal_item_id = -1;
+    std::string personal_item_name;
+    std::string personal_item_icon = "personal_none";
+    std::string personal_item_note;
+    bool has_backpack = false;
+    std::vector<std::uint8_t> inventory_slots;       // 4 main slot indices (0 = empty)
+    std::vector<std::uint8_t> pack_slots;            // 4 knapsack / special slot indices (0 = empty)
+    std::vector<InventorySlotTelemetry> items;       // Materialized main inventory slots (4 fixed slots incl. empty or populated)
+    std::vector<InventorySlotTelemetry> pack_items;  // Materialized 4-slot backpack items when has_backpack
     std::uint64_t packets_decoded = 0;
     std::uint64_t last_update_s = 0;
 };
@@ -166,6 +175,7 @@ struct PlayerSessionView {
 
 struct RoomMemberSummary {
     std::uint32_t user_id = 0;
+    std::uint8_t slot_index = 0;
     std::string username;
     std::string nickname;
     ClientRegion region = ClientRegion::NtscU;
@@ -174,6 +184,10 @@ struct RoomMemberSummary {
     std::int16_t character_kind = 0;
     bool is_host = false;
     bool in_game_connected = false;
+    bool disconnected = false;
+    std::string depart_reason;  // "", "disconnected", "quit_downed", or "died"
+    std::uint64_t departed_elapsed_s = 0;
+    std::uint64_t died_elapsed_s = 0;
     LivePlayerTelemetry telemetry;
 };
 
@@ -190,6 +204,7 @@ struct RoomSummaryView {
     ClientRegion host_region = ClientRegion::NtscU;
     std::string host_name;
     std::uint32_t cur_players = 0;
+    std::uint32_t launched_players = 0;
     std::uint32_t max_players = 4;
     std::uint16_t scenario_id = 0;
     std::uint8_t difficulty = 0;
@@ -199,9 +214,12 @@ struct RoomSummaryView {
     bool infinity = false;
     bool in_game = false;
     std::uint64_t age_s = 0;
+    std::uint64_t wait_limit_s = 1800;
+    std::uint64_t match_elapsed_s = 0;
     std::uint16_t rng_seed = 0;
     std::uint64_t mcsls_packets = 0;
     std::vector<RoomMemberSummary> members;
+    std::vector<RoomMemberSummary> departed_members;
 };
 
 struct GameModuleSnapshot {

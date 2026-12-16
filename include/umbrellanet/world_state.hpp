@@ -57,6 +57,7 @@ struct AreaChannel {
 
 struct RoomItemSlotState {
     bool known_id = false;
+    bool manual_seed = false;
     std::uint16_t item_id = 0;
     std::int16_t count = -1;          // -1 when unknown, >= 0 when known/seeded
     std::int16_t uses_observed = 0;   // Incremented on Channel 5 op 0 (ItemSlot_UseOne)
@@ -84,6 +85,11 @@ struct RoomMember {
     LivePlayerTelemetry telemetry;
     std::uint64_t last_telemetry_ms = 0;
     bool had_ground_pickup = false;
+    std::uint16_t last_combine_pair = 0;
+    bool disconnected = false;
+    std::uint64_t departed_elapsed_s = 0;
+    std::uint64_t died_elapsed_s = 0;
+    bool death_latched = false;
 };
 
 struct GameRoom {
@@ -104,14 +110,18 @@ struct GameRoom {
     std::uint8_t friendly_fire = 0;
     std::uint8_t nightmare = 0;
     std::uint8_t infinity = 0;
+    std::uint8_t hp_handicap = 0;     // File 2 D_00728450 index (0=1.0x, 1=0.8x, 2=0.5x, 3=0.3x)
     std::uint8_t jp_status = 1;       // 1=free, 2=creating, 3=waiting, 4=in-game
     std::array<std::uint8_t, 6> jp_rules{3, 1, 1, 0, 0, 0};
     std::uint32_t gamesess_id = 0;
     std::uint64_t created_ms = 0;
+    std::uint64_t match_started_ms = 0;
     std::uint16_t rng_seed = 0;
+    bool online_items_seeded = false;
     std::uint64_t mcsls_packets = 0;
     std::array<RoomItemSlotState, 256> item_slots{};
-    std::vector<RoomMember> members;  // Up to 4 members with distinct slot_index 0..3
+    std::vector<RoomMember> members;           // Up to 4 active members with distinct slot_index 0..3
+    std::vector<RoomMember> departed_members;  // Members who disconnected mid-match while match remains live
 };
 
 struct WebSessionTicket {
@@ -232,14 +242,19 @@ public:
     const std::vector<MatchClearRecord>& recent_results(GameTitle game) const noexcept;
     std::string render_database_html(GameTitle game, std::string_view fallback_html) const;
 
-    // Optional item-slot table seeding & Outbreak 1/2 item/character metadata helpers.
+    // Optional item-slot table seeding & Outbreak 1/2 item/character/room metadata helpers.
     bool seed_room_item_slot(std::uint32_t room_oid,
                              std::uint8_t slot_index,
                              std::uint16_t item_id,
                              std::int16_t count);
+    std::size_t seed_scenario_online_items(std::uint32_t room_oid, std::uint16_t rng_seed);
     static std::string item_name(std::int32_t item_id);
+    static std::string item_category(std::int32_t item_id);
+    static std::string room_name(GameTitle game, std::uint16_t lobby_scenario_id, std::uint16_t room_id);
     static std::string character_name(std::int16_t character_id, std::uint8_t npc_model = 0);
-    static std::int16_t character_default_max_hp(std::int16_t character_id) noexcept;
+    static std::int16_t character_default_max_hp(std::int16_t character_id,
+                                                 GameTitle game = GameTitle::File1,
+                                                 std::uint8_t f2_handicap = 0) noexcept;
 
     // Cross-region mcsls frame routing & JP<->SNAP header translation.
     void route_from_snap_mcsls(std::uint32_t room_oid,

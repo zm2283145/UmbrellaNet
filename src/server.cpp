@@ -101,6 +101,25 @@ std::optional<std::uint32_t> json_extract_u32(std::string_view json, std::string
     return static_cast<std::uint32_t>(val);
 }
 
+void write_slot_array_json(std::ostringstream& oss, const std::vector<InventorySlotTelemetry>& arr) {
+    oss << "[";
+    for (std::size_t i = 0; i < arr.size(); ++i) {
+        if (i > 0) oss << ",";
+        const auto& it = arr[i];
+        oss << "{"
+            << "\"slot_index\":" << static_cast<unsigned>(it.slot_index) << ","
+            << "\"item_id\":" << it.item_id << ","
+            << "\"item_name\":\"" << json_escape(it.item_name) << "\","
+            << "\"item_category\":\"" << json_escape(it.item_category) << "\","
+            << "\"count\":" << it.count << ","
+            << "\"uses_observed\":" << it.uses_observed << ","
+            << "\"equipped\":" << (it.equipped ? "true" : "false") << ","
+            << "\"is_pack_slot\":" << (it.is_pack_slot ? "true" : "false")
+            << "}";
+    }
+    oss << "]";
+}
+
 void write_telemetry_json(std::ostringstream& oss, const LivePlayerTelemetry& t) {
     oss << "{"
         << "\"active\":" << (t.active ? "true" : "false") << ","
@@ -110,6 +129,7 @@ void write_telemetry_json(std::ostringstream& oss, const LivePlayerTelemetry& t)
         << "\"npc_model\":" << static_cast<unsigned>(t.npc_model) << ","
         << "\"character_name\":\"" << json_escape(t.character_name) << "\","
         << "\"room_id\":" << t.room_id << ","
+        << "\"room_name\":\"" << json_escape(t.room_name) << "\","
         << "\"pos_x\":" << t.pos_x << ","
         << "\"pos_y\":" << t.pos_y << ","
         << "\"pos_z\":" << t.pos_z << ","
@@ -131,24 +151,20 @@ void write_telemetry_json(std::ostringstream& oss, const LivePlayerTelemetry& t)
         << "\"hand_slot\":" << static_cast<unsigned>(t.hand_slot) << ","
         << "\"equipped_item_id\":" << t.equipped_item_id << ","
         << "\"equipped_weapon\":\"" << json_escape(t.equipped_weapon) << "\","
+        << "\"equipped_category\":\"" << json_escape(t.equipped_category) << "\","
         << "\"equipped_ammo\":" << t.equipped_ammo << ","
+        << "\"personal_item_id\":" << t.personal_item_id << ","
+        << "\"personal_item_name\":\"" << json_escape(t.personal_item_name) << "\","
+        << "\"personal_item_icon\":\"" << json_escape(t.personal_item_icon) << "\","
+        << "\"personal_item_note\":\"" << json_escape(t.personal_item_note) << "\","
+        << "\"has_backpack\":" << (t.has_backpack ? "true" : "false") << ","
         << "\"packets_decoded\":" << t.packets_decoded << ","
         << "\"last_update_s\":" << t.last_update_s << ","
-        << "\"items\":[";
-    for (std::size_t i = 0; i < t.items.size(); ++i) {
-        if (i > 0) oss << ",";
-        const auto& it = t.items[i];
-        oss << "{"
-            << "\"slot_index\":" << static_cast<unsigned>(it.slot_index) << ","
-            << "\"item_id\":" << it.item_id << ","
-            << "\"item_name\":\"" << json_escape(it.item_name) << "\","
-            << "\"count\":" << it.count << ","
-            << "\"uses_observed\":" << it.uses_observed << ","
-            << "\"equipped\":" << (it.equipped ? "true" : "false") << ","
-            << "\"is_pack_slot\":" << (it.is_pack_slot ? "true" : "false")
-            << "}";
-    }
-    oss << "]}";
+        << "\"items\":";
+    write_slot_array_json(oss, t.items);
+    oss << ",\"pack_items\":";
+    write_slot_array_json(oss, t.pack_items);
+    oss << "}";
 }
 
 }  // namespace
@@ -543,6 +559,9 @@ ServerSnapshot UmbrellaNetServer::snapshot_locked() const {
                     rv.scenario_name = scenario_name_for(title, rm->scenario_id);
                     rv.cur_players = static_cast<std::uint32_t>(rm->members.size());
                     rv.max_players = rm->max_players;
+                    rv.launched_players = std::min<std::uint32_t>(
+                        rv.max_players,
+                        static_cast<std::uint32_t>(rm->members.size() + rm->departed_members.size()));
                     rv.scenario_id = rm->scenario_id;
                     rv.difficulty = rm->difficulty;
                     rv.has_password = !rm->password.empty();
@@ -551,19 +570,31 @@ ServerSnapshot UmbrellaNetServer::snapshot_locked() const {
                     rv.infinity = (rm->infinity != 0);
                     rv.in_game = (rm->jp_status == 4u) || ((rm->room_stat & 0x40000000u) != 0u);
                     rv.age_s = (now_ms > rm->created_ms && rm->created_ms > 0) ? ((now_ms - rm->created_ms) / 1000u) : 0u;
+                    // JP rule[1]: 0=5m (300s), 1=15m (900s), 2=30m (1800s); SNAP default = 30m (1800s)
+                    const bool jp_host = !rm->members.empty() && rm->members.front().transport == TransportKind::JpTcp;
+                    rv.wait_limit_s = !jp_host                  ? 1800u
+                                      : (rm->jp_rules[1] == 0u) ? 300u
+                                      : (rm->jp_rules[1] == 1u) ? 900u
+                                                                : 1800u;
+                    const std::uint64_t mstart = (rm->match_started_ms > 0) ? rm->match_started_ms : rm->created_ms;
+                    rv.match_elapsed_s = rv.in_game && mstart > 0 && now_ms > mstart ? ((now_ms - mstart) / 1000u) : rv.age_s;
                     rv.rng_seed = rm->rng_seed;
                     rv.mcsls_packets = rm->mcsls_packets;
-                    for (std::size_t mi = 0; mi < rm->members.size(); ++mi) {
-                        const auto& m = rm->members[mi];
+
+                    auto build_member_summary = [&](const RoomMember& m, bool is_host_slot) {
                         const AccountRecord* acc = world_.find_account_by_id(m.user_id);
                         RoomMemberSummary ms;
                         ms.user_id = m.user_id;
+                        ms.slot_index = m.slot_index;
                         ms.username = acc ? acc->username : m.handle_16;
                         ms.nickname = !m.handle_16.empty() ? m.handle_16 : ms.username;
                         ms.region = m.region;
                         ms.transport = m.transport;
-                        ms.is_host = (mi == 0);
+                        ms.is_host = is_host_slot;
                         ms.in_game_connected = m.in_game_connected;
+                        ms.disconnected = m.disconnected;
+                        ms.departed_elapsed_s = m.departed_elapsed_s;
+                        ms.died_elapsed_s = m.died_elapsed_s;
                         bool has_mini = false;
                         for (std::size_t k = 0xC8u; k <= 0xCFu; ++k) {
                             if (m.profile[k] != 0u) {
@@ -588,7 +619,8 @@ ServerSnapshot UmbrellaNetServer::snapshot_locked() const {
                                 WorldState::character_name(ms.telemetry.character_id, ms.telemetry.npc_model);
                         }
                         if (ms.telemetry.max_hp <= 0) {
-                            ms.telemetry.max_hp = WorldState::character_default_max_hp(ms.telemetry.character_id);
+                            ms.telemetry.max_hp =
+                                WorldState::character_default_max_hp(ms.telemetry.character_id, title, rm->hp_handicap);
                         }
                         ms.telemetry.last_update_s =
                             (m.last_telemetry_ms > 0 && now_ms > m.last_telemetry_ms)
@@ -597,11 +629,27 @@ ServerSnapshot UmbrellaNetServer::snapshot_locked() const {
                         if (ms.telemetry.character_id >= 0 && ms.character_id < 0) {
                             ms.character_id = ms.telemetry.character_id;
                         }
+                        if (ms.telemetry.dead || ms.telemetry.zombified) {
+                            ms.depart_reason = "died";
+                        } else if (ms.disconnected && (ms.telemetry.down || ms.telemetry.dying)) {
+                            ms.depart_reason = "quit_downed";
+                        } else if (ms.disconnected) {
+                            ms.depart_reason = "disconnected";
+                        }
+                        return ms;
+                    };
+
+                    for (std::size_t mi = 0; mi < rm->members.size(); ++mi) {
+                        const bool is_host_member = (rm->members[mi].slot_index == 0u) || (mi == 0u && rm->departed_members.empty());
+                        RoomMemberSummary ms = build_member_summary(rm->members[mi], is_host_member);
                         if (ms.is_host) {
-                            rv.host_region = m.region;
+                            rv.host_region = rm->members[mi].region;
                             rv.host_name = !ms.nickname.empty() ? ms.nickname : ms.username;
                         }
                         rv.members.push_back(std::move(ms));
+                    }
+                    for (const auto& dm : rm->departed_members) {
+                        rv.departed_members.push_back(build_member_summary(dm, false));
                     }
                     if (rv.in_game) ++out.active_matches;
                     else ++out.open_rooms;
@@ -656,6 +704,33 @@ std::string UmbrellaNetServer::status_json_locked() const {
         for (std::size_t i = 0; i < mod.rooms.size(); ++i) {
             if (i > 0) oss << ",";
             const auto& r = mod.rooms[i];
+            auto write_member_list = [](std::ostringstream& s_out, const std::vector<RoomMemberSummary>& vec) {
+                s_out << "[";
+                for (std::size_t j = 0; j < vec.size(); ++j) {
+                    if (j > 0) s_out << ",";
+                    const auto& m = vec[j];
+                    s_out << "{"
+                          << "\"user_id\":" << m.user_id << ","
+                          << "\"slot_index\":" << static_cast<unsigned>(m.slot_index) << ","
+                          << "\"username\":\"" << json_escape(m.username) << "\","
+                          << "\"nickname\":\"" << json_escape(m.nickname) << "\","
+                          << "\"region\":\"" << region_label(m.region) << "\","
+                          << "\"transport\":\"" << transport_label(m.transport) << "\","
+                          << "\"character_id\":" << m.character_id << ","
+                          << "\"character_kind\":" << m.character_kind << ","
+                          << "\"is_host\":" << (m.is_host ? "true" : "false") << ","
+                          << "\"in_game_connected\":" << (m.in_game_connected ? "true" : "false") << ","
+                          << "\"disconnected\":" << (m.disconnected ? "true" : "false") << ","
+                          << "\"depart_reason\":\"" << json_escape(m.depart_reason) << "\","
+                          << "\"departed_elapsed_s\":" << m.departed_elapsed_s << ","
+                          << "\"died_elapsed_s\":" << m.died_elapsed_s << ","
+                          << "\"telemetry\":";
+                    write_telemetry_json(s_out, m.telemetry);
+                    s_out << "}";
+                }
+                s_out << "]";
+            };
+
             oss << "{"
                 << "\"room_oid\":" << r.room_oid << ","
                 << "\"plaza_id\":" << r.plaza_id << ","
@@ -668,6 +743,7 @@ std::string UmbrellaNetServer::status_json_locked() const {
                 << "\"host_region\":\"" << region_label(r.host_region) << "\","
                 << "\"host_name\":\"" << json_escape(r.host_name) << "\","
                 << "\"cur_players\":" << r.cur_players << ","
+                << "\"launched_players\":" << r.launched_players << ","
                 << "\"max_players\":" << r.max_players << ","
                 << "\"scenario_id\":" << r.scenario_id << ","
                 << "\"difficulty\":" << static_cast<unsigned>(r.difficulty) << ","
@@ -677,27 +753,15 @@ std::string UmbrellaNetServer::status_json_locked() const {
                 << "\"infinity\":" << (r.infinity ? "true" : "false") << ","
                 << "\"in_game\":" << (r.in_game ? "true" : "false") << ","
                 << "\"age_s\":" << r.age_s << ","
+                << "\"wait_limit_s\":" << r.wait_limit_s << ","
+                << "\"match_elapsed_s\":" << r.match_elapsed_s << ","
                 << "\"rng_seed\":" << r.rng_seed << ","
                 << "\"mcsls_packets\":" << r.mcsls_packets << ","
-                << "\"members\":[";
-            for (std::size_t j = 0; j < r.members.size(); ++j) {
-                if (j > 0) oss << ",";
-                const auto& m = r.members[j];
-                oss << "{"
-                    << "\"user_id\":" << m.user_id << ","
-                    << "\"username\":\"" << json_escape(m.username) << "\","
-                    << "\"nickname\":\"" << json_escape(m.nickname) << "\","
-                    << "\"region\":\"" << region_label(m.region) << "\","
-                    << "\"transport\":\"" << transport_label(m.transport) << "\","
-                    << "\"character_id\":" << m.character_id << ","
-                    << "\"character_kind\":" << m.character_kind << ","
-                    << "\"is_host\":" << (m.is_host ? "true" : "false") << ","
-                    << "\"in_game_connected\":" << (m.in_game_connected ? "true" : "false") << ","
-                    << "\"telemetry\":";
-                write_telemetry_json(oss, m.telemetry);
-                oss << "}";
-            }
-            oss << "]}";
+                << "\"members\":";
+            write_member_list(oss, r.members);
+            oss << ",\"departed_members\":";
+            write_member_list(oss, r.departed_members);
+            oss << "}";
         }
         oss << "]}";
     };

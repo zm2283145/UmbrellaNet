@@ -107,16 +107,19 @@ const auto snap = outbreak_host.snapshot();
 // snap.reobf1.online_players, snap.reobf1.active_matches,
 // snap.reobf2.online_players, snap.reobf2.active_matches
 // Every RoomMemberSummary & PlayerSessionView also exposes `.telemetry` (LivePlayerTelemetry):
-//   character_name, room_id, pos_x/y/z, hp/max_hp, condition ("Fine"/"Caution"/"Danger"/"Down"/"Dead"/"Zombie"),
-//   bleeding, poisoned, virus_stage / virus_min_pct..virus_max_pct, equipped_weapon, equipped_ammo, items[]
+//   character_name, room_id, room_name ("J's BAR", "Main Hall", etc.), pos_x/y/z,
+//   hp/max_hp (scaled per character & File 2 D_00728450 handicap), condition, bleeding, poisoned,
+//   virus_stage / virus_min_pct..virus_max_pct, equipped_weapon, equipped_category, equipped_ammo,
+//   personal_item_id/name/icon/note, has_backpack, items[4] (with item_category), pack_items[4]
+// Every RoomSummaryView also exposes:
+//   wait_limit_s, match_elapsed_s, launched_players, departed_members[] (depart_reason: "disconnected"|"quit_downed"|"died")
 ```
 
 Alternatively, `outbreak_host.start_background(&unet_err)` runs its own background poll loop and stops cleanly in `stop()` / destructor.
 
-### Standalone Web Admin & Live Telemetry Console (`/admin`)
-When running standalone (`umbrellanet_server`, optionally with `--admin-token <secret>`), open `http://<server_ip>:<http_port>/admin` in any browser for a zero-dependency dark-themed command console backed by `/api/status` and `/api/admin/*`:
-- Live auto-refreshing survivor telemetry cards (Character, Scenario, Room ID, 3D coords, RE vitality bar & exact HP, Bleed/Poison/Dying/Zombie badges, T-Virus gauge, Equipped Weapon + Ammo, and 4+4 Inventory slots) passively decoded from relayed `mcsls` (`NETAQ`) packets without mutating a single relayed byte.
-- Moderation actions: kick active player sessions, force-close/reset stuck rooms, create/reset-password/ban/unban/delete accounts, live-edit File 1 & File 2 `TOP_INFOR.HTM` MOTDs, and inspect/clear `DATABASE.HTM` rankings.
+### Public Live Status Monitor (`/players`) & Standalone Admin Console (`/admin`)
+- **`GET /players` (public, no token required)**: PS2 Outbreak CRT Status Monitor featuring animated green ECG heartbeat + sweeping green CRT scanner bars (`IN LOBBY`, `OPEN GAMES`, `IN PROGRESS`), `Horizontal`/`Vertical` and `File #1 and File #2 side by side` toggles, amber state-change card highlights, `STARTS IN` countdowns & `PLAYING` elapsed clocks, custom inline SVG vector survivor portraits & item/personal/backpack artwork, and `Died` / `Quit while downed` / `Disconnected` slot retention.
+- **`GET /admin` (optional `--admin-token <secret>`)**: Full moderation console reusing the same custom vector survivor cards plus kick, force-close room, account create/reset/ban/unban/delete, live `TOP_INFOR.HTM` MOTD editor, and `DATABASE.HTM` ranking management.
 
 ## 5. DNS Hostnames Required for PS2 / PCSX2
 

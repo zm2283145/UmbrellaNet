@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "umbrellanet/survivor_cards_ui.hpp"
+
+#include <string>
 #include <string_view>
 
 namespace umbrellanet {
 
-inline constexpr std::string_view kAdminDashboardHtml = R"HTML(<!DOCTYPE html>
+inline std::string build_admin_dashboard_html() {
+    static constexpr std::string_view kAdminPart1 = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -78,21 +82,22 @@ header {
   align-items: center;
   gap: 8px;
 }
-button, input, select, textarea {
+button, input, select, textarea, a.btn-link {
   font: inherit;
   color: var(--text);
   background: var(--panel-alt);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 6px 10px;
+  text-decoration: none;
 }
-button {
+button, a.btn-link {
   cursor: pointer;
   font-weight: 600;
   font-size: 0.82rem;
   transition: border-color 0.15s, background 0.15s;
 }
-button:hover { border-color: #4b5e82; background: #1c2536; }
+button:hover, a.btn-link:hover { border-color: #4b5e82; background: #1c2536; }
 .btn-danger { background: rgba(225, 29, 72, 0.16); border-color: rgba(225, 29, 72, 0.55); color: #fecdd3; }
 .btn-danger:hover { background: rgba(225, 29, 72, 0.3); }
 .btn-primary { background: rgba(6, 182, 212, 0.18); border-color: rgba(6, 182, 212, 0.55); color: #cffafe; }
@@ -156,84 +161,6 @@ section.card {
 .b-bleed { background: rgba(225, 29, 72, 0.22); color: #fecdd3; border-color: rgba(225, 29, 72, 0.5); }
 .b-info { background: rgba(56, 189, 248, 0.14); color: #bae6fd; border-color: rgba(56, 189, 248, 0.35); }
 .b-muted { background: rgba(139, 155, 180, 0.13); color: #cbd5e1; border-color: rgba(139, 155, 180, 0.3); }
-.rooms-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.room-box {
-  background: var(--panel-alt);
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 14px;
-}
-.room-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--border);
-}
-.room-meta { color: var(--muted); font-size: 0.8rem; }
-.survivors-grid {
-  margin-top: 12px;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
-  gap: 12px;
-}
-.surv-card {
-  background: #0c1018;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.surv-hdr {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-}
-.bar-row { display: flex; flex-direction: column; gap: 4px; font-size: 0.77rem; }
-.bar-track {
-  height: 8px;
-  background: #1a2232;
-  border-radius: 999px;
-  overflow: hidden;
-}
-.bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s; }
-.weapon-box {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: #131a27;
-  border: 1px solid #222e45;
-  border-radius: 6px;
-  padding: 6px 9px;
-  font-size: 0.8rem;
-}
-.inv-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px;
-}
-.inv-slot {
-  background: #111723;
-  border: 1px solid #1e293b;
-  border-radius: 5px;
-  padding: 4px 7px;
-  font-size: 0.74rem;
-  display: flex;
-  justify-content: space-between;
-  gap: 6px;
-  overflow: hidden;
-}
-.inv-slot.eq { border-color: rgba(56, 189, 248, 0.55); background: rgba(56, 189, 248, 0.08); }
-.inv-slot span.nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .two-col {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
@@ -265,6 +192,9 @@ textarea { width: 100%; min-height: 88px; font-family: ui-monospace, SFMono-Regu
   display: none;
   z-index: 50;
 }
+)HTML";
+
+    static constexpr std::string_view kAdminPart2 = R"HTML(
 </style>
 </head>
 <body>
@@ -278,6 +208,7 @@ textarea { width: 100%; min-height: 88px; font-family: ui-monospace, SFMono-Regu
   </div>
   <div class="toolbar">
     <span id="auth-pill" class="badge b-muted">Open Local Mode</span>
+    <a class="btn-link" href="/players" target="_blank" rel="noopener">Public /players</a>
     <button id="btn-pause" onclick="togglePause()">Pause Auto-Refresh</button>
     <button class="btn-primary" onclick="fetchOverview(true)">Refresh Now</button>
     <button onclick="promptToken()">Set Admin Token</button>
@@ -369,17 +300,14 @@ textarea { width: 100%; min-height: 88px; font-family: ui-monospace, SFMono-Regu
 </main>
 
 <div id="toast"></div>
-)HTML"
-R"HTML(
 <script>
 let paused = false;
 let motdLoaded = false;
 let adminToken = sessionStorage.getItem('umbrellanet_admin_token') || new URLSearchParams(location.search).get('token') || '';
 if (adminToken) sessionStorage.setItem('umbrellanet_admin_token', adminToken);
+)HTML";
 
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
+    static constexpr std::string_view kAdminPart3 = R"HTML(
 function toast(msg, isErr) {
   const el = document.getElementById('toast');
   el.textContent = msg;
@@ -422,83 +350,6 @@ function condBadge(cond) {
   if (c === 'Zombie') return '<span class="badge b-poison">ZOMBIE</span>';
   return `<span class="badge b-muted">${esc(c.toUpperCase())}</span>`;
 }
-function hpColor(cond) {
-  if (cond === 'Fine') return 'var(--fine)';
-  if (cond === 'Caution') return 'var(--caution)';
-  if (cond === 'Zombie') return 'var(--poison)';
-  return 'var(--danger)';
-}
-function diffName(d) {
-  return ['Easy', 'Normal', 'Hard', 'Very Hard'][d] || ('Diff ' + d);
-}
-function renderSurvivorCard(m) {
-  const t = m.telemetry || {};
-  const maxHp = Math.max(1, t.max_hp || 2000);
-  const hp = t.active ? Math.max(0, t.hp || 0) : maxHp;
-  const hpPct = t.active ? Math.min(100, Math.round((hp * 100) / maxHp)) : 0;
-  const vPct = t.active ? (t.virus_max_pct ?? 0) : 0;
-  const flags = [];
-  if (t.bleeding) flags.push('<span class="badge b-bleed">BLEED</span>');
-  if (t.poisoned) flags.push('<span class="badge b-poison">POISON</span>');
-  if (t.dying) flags.push('<span class="badge b-danger">DYING</span>');
-  if (t.action === 2) flags.push('<span class="badge b-info">AIM / FIRE</span>');
-
-  const items = Array.isArray(t.items) ? t.items : [];
-  let invHtml = '';
-  if (items.length === 0) {
-    invHtml = '<div class="empty" style="grid-column:1/-1;padding:2px 0">No inventory packets observed yet</div>';
-  } else {
-    invHtml = items.map(it => {
-      const cnt = (it.count !== undefined && it.count >= 0) ? `x${it.count}` : (it.uses_observed > 0 ? `-${it.uses_observed}` : '');
-      const tag = it.is_pack_slot ? ' [P]' : '';
-      return `<div class="inv-slot ${it.equipped ? 'eq' : ''}">
-        <span class="nm" title="${esc(it.item_name)}">${esc(it.item_name)}${tag}</span>
-        <strong>${esc(cnt)}</strong>
-      </div>`;
-    }).join('');
-  }
-  const ammoTxt = (t.equipped_ammo !== undefined && t.equipped_ammo >= 0) ? `Ammo: ${t.equipped_ammo}` : 'Melee / Unseeded';
-  const posTxt = t.active ? `R#${t.room_id} (${Math.round(t.pos_x)}, ${Math.round(t.pos_y)}, ${Math.round(t.pos_z)})` : 'Waiting Room';
-
-  return `<div class="surv-card">
-    <div class="surv-hdr">
-      <div>
-        <strong>${esc(m.nickname || m.username)}</strong>
-        ${m.is_host ? '<span class="badge b-info">HOST</span>' : ''}
-        <div style="font-size:0.76rem;color:var(--muted)">
-          ${esc(t.character_name || 'Unassigned')} · ${esc(m.region)} (${esc(m.transport)})
-        </div>
-      </div>
-      <div style="display:flex;gap:6px;align-items:center">
-        ${condBadge(t.condition)}
-        <button class="btn-danger" style="padding:3px 7px;font-size:0.72rem" onclick="kickPlayer(${m.user_id})">Kick</button>
-      </div>
-    </div>
-    <div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center;font-size:0.75rem;color:var(--muted)">
-      <span>${esc(posTxt)}</span>
-      ${flags.join('')}
-    </div>
-    <div class="bar-row">
-      <div style="display:flex;justify-content:space-between">
-        <span>Vitality (HP)</span>
-        <strong>${t.active ? `${t.hp} / ${maxHp}` : 'Lobby Standby'}</strong>
-      </div>
-      <div class="bar-track"><div class="bar-fill" style="width:${hpPct}%;background:${hpColor(t.condition)}"></div></div>
-    </div>
-    <div class="bar-row">
-      <div style="display:flex;justify-content:space-between">
-        <span>T-Virus Gauge (Stage ${t.virus_stage ?? 0})</span>
-        <strong>${t.active ? `${t.virus_min_pct}–${t.virus_max_pct}%` : '0%'}</strong>
-      </div>
-      <div class="bar-track"><div class="bar-fill" style="width:${vPct}%;background:var(--virus)"></div></div>
-    </div>
-    <div class="weapon-box">
-      <span>Equipped: <strong>${esc(t.equipped_weapon || 'Unarmed')}</strong></span>
-      <span style="color:var(--muted)">${esc(ammoTxt)}</span>
-    </div>
-    <div class="inv-grid">${invHtml}</div>
-  </div>`;
-}
 
 async function fetchOverview(forceMotd) {
   try {
@@ -527,27 +378,9 @@ async function fetchOverview(forceMotd) {
     ];
     document.getElementById('rooms-badge').textContent = `${allRooms.length} Room(s)`;
     const rc = document.getElementById('rooms-container');
-    if (allRooms.length === 0) {
-      rc.innerHTML = '<div class="empty">No active rooms or matches right now. Launch a room from PCSX2 or PS2 to watch live NETAQ telemetry.</div>';
-    } else {
-      rc.innerHTML = allRooms.map(r => `
-        <div class="room-box">
-          <div class="room-top">
-            <div>
-              <span class="badge ${r.in_game ? 'b-fine' : 'b-caution'}">${r.in_game ? 'IN-GAME' : 'WAITING'}</span>
-              <strong style="margin-left:6px">${esc(r.name || ('Room #' + r.room_oid))}</strong>
-              <span class="room-meta" style="margin-left:8px">
-                ${esc(r._gameLabel)} · ${esc(r.town_name)} / ${esc(r.area_name)} (Slot ${r.slot_id}) ·
-                Scenario: <strong>${esc(r.scenario_name || ('#' + r.scenario_id))}</strong> (${diffName(r.difficulty)}) ·
-                Players: ${r.cur_players}/${r.max_players} · mcsls pkts: ${r.mcsls_packets || 0}${r.rng_seed ? ` · seed: 0x${r.rng_seed.toString(16).toUpperCase()}` : ''}
-              </span>
-            </div>
-            <button class="btn-danger" onclick="closeRoom(${r.room_oid})">Close / Reset Room</button>
-          </div>
-          <div class="survivors-grid">${(r.members || []).map(renderSurvivorCard).join('')}</div>
-        </div>
-      `).join('');
-    }
+    rc.innerHTML = allRooms.length === 0
+      ? '<div class="empty">No active rooms or matches right now. Launch a room from PCSX2 or PS2 to watch live NETAQ telemetry.</div>'
+      : allRooms.map(r => renderRoomCard(r, { isAdmin: true })).join('');
 
     const allPlayers = [
       ...(m1.players || []).map(x => ({...x, _g: 'File 1'})),
@@ -559,11 +392,12 @@ async function fetchOverview(forceMotd) {
       ? '<tr><td colspan="9" class="empty">No active client sessions.</td></tr>'
       : allPlayers.map(pl => {
           const t = pl.telemetry || {};
+          const locLabel = t.active && t.room_name ? `${pl.room_name} (${t.room_name})` : (pl.room_name ? `${pl.channel_name} / ${pl.room_name}` : pl.channel_name);
           return `<tr>
             <td>${esc(pl._g)}</td>
             <td><strong>${esc(pl.nickname || pl.username)}</strong> <span style="color:var(--muted)">(${esc(pl.username)})</span></td>
             <td>${esc(pl.region)} · ${esc(pl.transport)}</td>
-            <td>${esc(pl.room_name ? `${pl.channel_name} / ${pl.room_name}` : pl.channel_name)}</td>
+            <td>${esc(locLabel)}</td>
             <td>${esc(t.character_name || '-')} ${t.active ? condBadge(t.condition) : ''}</td>
             <td>${t.active ? `${esc(t.equipped_weapon)} (${t.virus_min_pct}–${t.virus_max_pct}% V)` : '-'}</td>
             <td>${esc(pl.peer_ip || '-')}</td>
@@ -678,5 +512,18 @@ setInterval(() => { if (!paused) fetchOverview(false); }, 1500);
 </body>
 </html>
 )HTML";
+
+    std::string out;
+    out.reserve(kAdminPart1.size() + kSurvivorCardCss.size() + kAdminPart2.size() + kSurvivorCardJsPart1.size() +
+                kSurvivorCardJsPart2.size() + kSurvivorCardJsPart3.size() + kAdminPart3.size());
+    out.append(kAdminPart1);
+    out.append(kSurvivorCardCss);
+    out.append(kAdminPart2);
+    out.append(kSurvivorCardJsPart1);
+    out.append(kSurvivorCardJsPart2);
+    out.append(kSurvivorCardJsPart3);
+    out.append(kAdminPart3);
+    return out;
+}
 
 }  // namespace umbrellanet

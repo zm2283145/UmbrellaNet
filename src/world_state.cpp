@@ -2,6 +2,7 @@
 #include "umbrellanet/world_state.hpp"
 #include "umbrellanet/crypto.hpp"
 #include "umbrellanet/net_io.hpp"
+#include "umbrellanet/scenario_data.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -428,6 +429,9 @@ GameRoom* WorldState::create_room(GameTitle game,
     room.members.push_back(std::move(host));
 
     auto [it, _] = rooms_.emplace(room.room_oid, std::move(room));
+    for (auto& m : it->second.members) {
+        refresh_member_derived_telemetry(it->second, m);
+    }
     return &it->second;
 }
 
@@ -498,6 +502,7 @@ WorldState::JoinRoomStatus WorldState::join_room(std::uint32_t room_oid,
     RoomMember m = joiner;
     m.slot_index = slot;
     room->members.push_back(std::move(m));
+    refresh_member_derived_telemetry(*room, room->members.back());
     if (room->members.size() >= room->max_players) {
         // Keep waiting status until start_match
     }
@@ -510,10 +515,23 @@ bool WorldState::leave_room(std::uint32_t room_oid, std::uint32_t user_id, bool*
     if (it == rooms_.end()) return false;
     GameRoom& room = it->second;
 
+    const bool in_match = ((room.room_stat & 0x40000000u) != 0u) || (room.jp_status == 4u);
+    const std::uint64_t now_ms = steady_millis();
     bool was_host = false;
     for (auto mit = room.members.begin(); mit != room.members.end(); ++mit) {
         if (mit->user_id == user_id) {
             was_host = (mit->slot_index == 0);
+            if (in_match && room.members.size() > 1u) {
+                RoomMember dep = *mit;
+                dep.disconnected = true;
+                dep.in_game_connected = false;
+                const std::uint64_t base_ms = (room.match_started_ms > 0) ? room.match_started_ms : room.created_ms;
+                dep.departed_elapsed_s = (base_ms > 0 && now_ms > base_ms) ? ((now_ms - base_ms) / 1000u) : 0u;
+                std::erase_if(room.departed_members, [&](const RoomMember& x) {
+                    return x.user_id == dep.user_id || x.slot_index == dep.slot_index;
+                });
+                room.departed_members.push_back(std::move(dep));
+            }
             room.members.erase(mit);
             break;
         }
@@ -521,8 +539,8 @@ bool WorldState::leave_room(std::uint32_t room_oid, std::uint32_t user_id, bool*
     if (out_was_host) *out_was_host = was_host;
 
     // Pre-game host departure on JP cancels the slot; if room is now empty, remove it.
-    if (room.members.empty() || (was_host && (room.room_stat & 0x40000000u) == 0 && room.jp_status != 4u &&
-                                 !room.members.empty() && room.members.front().transport == TransportKind::JpTcp)) {
+    if (room.members.empty() || (was_host && !in_match && !room.members.empty() &&
+                                 room.members.front().transport == TransportKind::JpTcp)) {
         rooms_.erase(it);
         return true;
     }
@@ -537,16 +555,20 @@ std::uint32_t WorldState::start_match(std::uint32_t room_oid) {
     if (room->gamesess_id == 0) {
         room->gamesess_id = next_gamesess_id_++;
     }
+    if (room->match_started_ms == 0) {
+        room->match_started_ms = steady_millis();
+        room->departed_members.clear();
+    }
     room->room_stat |= 0x40000000u;
     room->jp_status = 4u;
+    if (!room->online_items_seeded) {
+        (void)populate_unambiguous_difficulty_items(room->game, room->scenario_id, room->difficulty, room->item_slots);
+    }
     return room->gamesess_id;
 }
 
 void WorldState::apply_snap_stat_to_room(GameRoom& room, std::uint32_t stat_val) {
     room.room_stat = stat_val;
-    if ((stat_val & 0x40000000u) != 0u) {
-        room.jp_status = 4u;
-    }
     const std::uint32_t packed = (stat_val & ~0x40000000u) >> 1;
     if (packed != 0u) {
         const std::uint16_t scen = static_cast<std::uint16_t>(packed & 0xFFu);
@@ -554,6 +576,16 @@ void WorldState::apply_snap_stat_to_room(GameRoom& room, std::uint32_t stat_val)
         room.difficulty = static_cast<std::uint8_t>((packed >> 10) & 0x3u);
         room.friendly_fire = static_cast<std::uint8_t>((packed >> 12) & 0x3u);
         room.jp_prop = (0x0011u << 16) | room.scenario_id;
+    }
+    if ((stat_val & 0x40000000u) != 0u) {
+        if (room.match_started_ms == 0) {
+            room.match_started_ms = steady_millis();
+            room.departed_members.clear();
+        }
+        room.jp_status = 4u;
+        if (!room.online_items_seeded) {
+            (void)populate_unambiguous_difficulty_items(room.game, room.scenario_id, room.difficulty, room.item_slots);
+        }
     }
 }
 
@@ -643,12 +675,30 @@ bool WorldState::seed_room_item_slot(std::uint32_t room_oid,
     if (!room) return false;
     RoomItemSlotState& st = room->item_slots[slot_index];
     st.known_id = true;
+    st.manual_seed = true;
     st.item_id = item_id;
     st.count = count;
     for (auto& m : room->members) {
         refresh_member_derived_telemetry(*room, m);
     }
     return true;
+}
+
+std::size_t WorldState::seed_scenario_online_items(std::uint32_t room_oid, std::uint16_t rng_seed) {
+    GameRoom* room = find_room_by_oid(room_oid);
+    if (!room) return 0u;
+    room->rng_seed = rng_seed;
+    const std::size_t n =
+        populate_online_scenario_items(room->game, room->scenario_id, room->difficulty, rng_seed, room->item_slots);
+    if (n > 0u) room->online_items_seeded = true;
+    for (auto& m : room->members) {
+        refresh_member_derived_telemetry(*room, m);
+    }
+    return n;
+}
+
+std::string WorldState::room_name(GameTitle game, std::uint16_t lobby_scenario_id, std::uint16_t room_id) {
+    return lookup_scenario_room_name(game, lobby_scenario_id, room_id);
 }
 
 std::string WorldState::character_name(std::int16_t character_id, std::uint8_t npc_model) {
@@ -668,17 +718,185 @@ std::string WorldState::character_name(std::int16_t character_id, std::uint8_t n
     }
 }
 
-std::int16_t WorldState::character_default_max_hp(std::int16_t character_id) noexcept {
+std::int16_t WorldState::character_default_max_hp(std::int16_t character_id,
+                                                  GameTitle game,
+                                                  std::uint8_t f2_handicap) noexcept {
+    // Retail D_006E6ED0[0..7] (player_16.c, verified in both SLPM_654.28 & SLPM_656.92):
+    std::int32_t base = 2000;
     switch (character_id) {
-    case 0: return 2300;  // Kevin
-    case 1: return 3000;  // Mark
-    case 2: return 1800;  // Jim
-    case 3: return 2100;  // George
-    case 4: return 2200;  // David
-    case 5: return 2000;  // Alyssa
-    case 6: return 1300;  // Yoko
-    case 7: return 1500;  // Cindy
-    default: return 2000;
+    case 0: base = 2300; break;  // Kevin
+    case 1: base = 3000; break;  // Mark
+    case 2: base = 1800; break;  // Jim
+    case 3: base = 2100; break;  // George
+    case 4: base = 2200; break;  // David
+    case 5: base = 2000; break;  // Alyssa
+    case 6: base = 1300; break;  // Yoko
+    case 7: base = 1500; break;  // Cindy
+    default: base = 2000; break;
+    }
+    if (game == GameTitle::File2) {
+        // Retail File 2 D_00728450[0..3] = {1.0f, 0.8f, 0.5f, 0.3f} (player_16.c:125)
+        static constexpr float kF2Scales[4] = {1.0f, 0.8f, 0.5f, 0.3f};
+        base = static_cast<std::int32_t>(static_cast<float>(base) * kF2Scales[f2_handicap & 3u]);
+    }
+    return static_cast<std::int16_t>(base);
+}
+
+std::string WorldState::item_category(std::int32_t item_id) {
+    if (item_id < 0) return "unknown";
+    switch (item_id) {
+    case 0x190: return "kevin45";
+    case 0x00:
+    case 0x01:
+    case 0x02:
+    case 0x05:
+    case 0x08:
+    case 0x191:
+    case 0x1C5:
+    case 0x1C8:
+        return "handgun";
+    case 0x03:
+    case 0x04:
+    case 0x06:
+    case 0x07:
+        return "magnum";
+    case 0x0A:
+        return "smg";
+    case 0x0B:
+    case 0x0C:
+    case 0x1C6:
+        return "shotgun";
+    case 0x0D:
+    case 0x0E:
+        return "rifle";
+    case 0x0F:
+    case 0x10:
+    case 0x11:
+    case 0x12:
+    case 0x14:
+    case 0x17:
+    case 0x18:
+    case 0x19:
+    case 0x1A:
+    case 0x1B:
+    case 0x20:
+        return "launcher";
+    case 0x13:
+    case 0x1C:
+    case 0x1D:
+    case 0x1E:
+    case 0x1F:
+        return "spray_weapon";
+    case 0x64:
+    case 0x65:
+    case 0x66:
+    case 0x6D:
+    case 0x71:
+    case 0x197:
+        return "melee_blade";
+    case 0x67:
+    case 0x68:
+    case 0x69:
+    case 0x6A:
+    case 0x6B:
+    case 0x6E:
+    case 0x6F:
+    case 0x70:
+    case 0x73:
+    case 0x74:
+    case 0x75:
+    case 0x77:
+    case 0x198:
+        return "melee_blunt";
+    case 0x6C:
+    case 0x72:
+    case 0x76:
+    case 0xA0:
+        return "thrown";
+    case 0xC8:
+    case 0xC9:
+    case 0xCA:
+    case 0xCB:
+    case 0xCC:
+    case 0xCD:
+    case 0xCE:
+    case 0xCF:
+    case 0xD0:
+    case 0xD1:
+    case 0xD2:
+    case 0xD3:
+        return "magazine";
+    case 0xFA:
+    case 0xFB:
+    case 0xFC:
+    case 0xFD:
+    case 0xFE:
+    case 0xFF:
+    case 0x100:
+    case 0x101:
+    case 0x102:
+    case 0x103:
+    case 0x104:
+    case 0x105:
+    case 0x106:
+    case 0x107:
+        return "ammo";
+    case 0x12C:
+        return "herb_green";
+    case 0x12D:
+        return "herb_blue";
+    case 0x12E:
+        return "herb_red";
+    case 0x12F:
+    case 0x130:
+    case 0x131:
+    case 0x132:
+    case 0x133:
+    case 0x134:
+    case 0x139:
+        return "herb_mixed";
+    case 0x135:
+        return "aid_spray";
+    case 0x136:
+    case 0x137:
+    case 0x13B:
+    case 0x13E:
+        return "medicine";
+    case 0x138:
+    case 0x13A:
+    case 0x13C:
+    case 0x13D:
+        return "antivirus";
+    case 0x9B:
+    case 0x9C:
+    case 0x9D:
+    case 0x9E:
+    case 0x9F:
+    case 0x1C3:
+    case 0x1C4:
+        return "bottle";
+    case 0x192:
+    case 0x193:
+    case 0x194:
+    case 0x195:
+    case 0x196:
+    case 0x199:
+    case 0x19A:
+    case 0x19B:
+    case 0x19C:
+    case 0x19D:
+    case 0x19E:
+    case 0x19F:
+    case 0x1A0:
+    case 0x1A1:
+    case 0x1A2:
+    case 0x1A3:
+    case 0x1A4:
+    case 0x1C2:
+    case 0x1C7:
+        return "tool";
+    default:
+        return item_id >= 10000 ? "key" : "tool";
     }
 }
 
@@ -864,20 +1082,40 @@ void WorldState::refresh_member_derived_telemetry(GameRoom& room, RoomMember& me
         }
     }
     t.character_name = character_name(t.character_id, t.npc_model);
+    t.room_name = t.active ? room_name(room.game, room.scenario_id, t.room_id) : std::string("Waiting Room");
 
+    const std::int16_t std_max_hp = character_default_max_hp(t.character_id, room.game, room.hp_handicap);
     if (t.max_hp <= 0) {
-        t.max_hp = character_default_max_hp(t.character_id);
+        t.max_hp = std_max_hp;
+    }
+    // In File 2, if the very first full-health packet reflects a 0.8x / 0.5x / 0.3x handicap scale, lock max_hp to it.
+    if (room.game == GameTitle::File2 && t.packets_decoded <= 2u && t.hp > 0 && (t.status_flags & 0x3Bu) == 0u) {
+        for (std::uint8_t hc = 1u; hc <= 3u; ++hc) {
+            const std::int16_t scaled = character_default_max_hp(t.character_id, GameTitle::File2, hc);
+            if (t.hp == scaled) {
+                room.hp_handicap = hc;
+                t.max_hp = scaled;
+                break;
+            }
+        }
     }
     if (t.hp > t.max_hp) {
         t.max_hp = t.hp;
     }
 
-    // Status bitmask (person_fields.h: 0x1 bleed, 0x2 poison, 0x8|0x10 dying, 0x20 dead, 0x120 down)
+    // Status bitmask (person_fields.h: 0x1 bleed, 0x2 poison, 0x8|0x10 dying, 0x20 dead, 0x120 down [0x100|0x20])
+    const bool has_down_bit = (t.status_flags & 0x100u) != 0u;
     t.bleeding = (t.status_flags & 0x001u) != 0u;
     t.poisoned = (t.status_flags & 0x002u) != 0u;
-    t.dying = (t.status_flags & 0x018u) != 0u;
-    t.dead = (t.status_flags & 0x020u) != 0u || (t.active && t.hp <= 0 && t.packets_decoded > 0);
-    t.down = !t.dead && ((t.status_flags & 0x100u) != 0u || t.dying);
+    t.dying = (t.status_flags & 0x018u) != 0u || has_down_bit;
+    t.dead = (((t.status_flags & 0x020u) != 0u) && !has_down_bit) || (t.active && t.hp <= 0 && t.packets_decoded > 0);
+    t.down = !t.dead && (has_down_bit || (t.status_flags & 0x018u) != 0u);
+    if ((t.dead || t.zombified) && !member.death_latched) {
+        member.death_latched = true;
+        const std::uint64_t now_ms = steady_millis();
+        const std::uint64_t base_ms = (room.match_started_ms > 0) ? room.match_started_ms : room.created_ms;
+        member.died_elapsed_s = (base_ms > 0 && now_ms > base_ms) ? ((now_ms - base_ms) / 1000u) : 0u;
+    }
 
     if (t.zombified) {
         t.condition = "Zombie";
@@ -941,35 +1179,131 @@ void WorldState::refresh_member_derived_telemetry(GameRoom& room, RoomMember& me
         ms.owner_slot = member.slot_index;
     }
 
-    // Build materialized inventory + equipped weapon view
-    t.items.clear();
-    auto push_slot_view = [&](std::uint8_t sidx, bool is_pack) {
-        if (sidx == 0u || sidx == 0xFFu) return;
-        const RoomItemSlotState& st = room.item_slots[sidx];
+    // Populate character-specific personal equipment metadata
+    t.has_backpack = (t.character_id == 6 && t.npc_model == 0);
+    for (std::uint8_t ps : t.pack_slots) {
+        if (ps != 0u && ps != 0xFFu) t.has_backpack = true;
+    }
+    if (t.npc_model > 0) {
+        t.personal_item_id = -1;
+        t.personal_item_name = "NPC Loadout";
+        t.personal_item_icon = "personal_npc";
+        t.personal_item_note = "Custom Survivor";
+    } else {
+        switch (t.character_id) {
+        case 0: {
+            t.personal_item_id = 0x190;
+            t.personal_item_name = "Kevin's .45 Auto";
+            t.personal_item_icon = "personal_kevin";
+            std::int16_t k_ammo = 7;
+            for (std::size_t s = 1u; s < 256u; ++s) {
+                if (room.item_slots[s].known_id && room.item_slots[s].item_id == 0x190u &&
+                    room.item_slots[s].owner_slot == member.slot_index && room.item_slots[s].count >= 0) {
+                    k_ammo = room.item_slots[s].count;
+                    break;
+                }
+            }
+            t.personal_item_note = std::to_string(k_ammo) + "/7 .45 ACP";
+            break;
+        }
+        case 1:
+            t.personal_item_id = 0x191;
+            t.personal_item_name = "Mark's Handgun";
+            t.personal_item_icon = "personal_mark";
+            t.personal_item_note = "9mm Personal Sidearm";
+            break;
+        case 2:
+            t.personal_item_id = 0x193;
+            t.personal_item_name = "Jim's Coin";
+            t.personal_item_icon = "personal_jim";
+            t.personal_item_note = "Coin Toss (+15% Crit)";
+            break;
+        case 3:
+            t.personal_item_id = 0x195;
+            t.personal_item_name = "Medical Set";
+            t.personal_item_icon = "personal_george";
+            t.personal_item_note = "Compounds Herbs -> Pills";
+            break;
+        case 4:
+            t.personal_item_id = 0x196;
+            t.personal_item_name = "Tool Pouch";
+            t.personal_item_icon = "personal_david";
+            t.personal_item_note = "Knife · Wrench · Tape · Parts";
+            break;
+        case 5:
+            t.personal_item_id = 0x19B;
+            t.personal_item_name = "Picking Tool";
+            t.personal_item_icon = "personal_alyssa";
+            t.personal_item_note = "4 Lockpicks (I / S / W / P)";
+            break;
+        case 6:
+            t.personal_item_id = 0x19C;
+            t.personal_item_name = "Yoko's Knapsack";
+            t.personal_item_icon = "personal_yoko";
+            t.personal_item_note = "+4 Extra Backpack Slots";
+            break;
+        case 7:
+            t.personal_item_id = 0x19D;
+            t.personal_item_name = "Herb Case";
+            t.personal_item_icon = "personal_cindy";
+            t.personal_item_note = "Stores G/B/R/Mixed Herbs";
+            break;
+        default:
+            t.personal_item_id = -1;
+            t.personal_item_name = "None";
+            t.personal_item_icon = "personal_none";
+            t.personal_item_note.clear();
+            break;
+        }
+    }
+
+    // Build materialized 4-slot main inventory & 4-slot backpack arrays (no raw "Slot #N" clutter in visible labels!)
+    auto make_slot_view = [&](std::uint8_t sidx, bool is_pack) -> InventorySlotTelemetry {
         InventorySlotTelemetry iv;
+        iv.is_pack_slot = is_pack;
+        if (sidx == 0u || sidx == 0xFFu) {
+            iv.slot_index = 0u;
+            iv.item_id = -1;
+            iv.item_name.clear();
+            iv.item_category = "empty";
+            iv.count = -1;
+            return iv;
+        }
+        const RoomItemSlotState& st = room.item_slots[sidx];
         iv.slot_index = sidx;
         iv.item_id = st.known_id ? static_cast<std::int32_t>(st.item_id) : -1;
-        iv.item_name = st.known_id ? item_name(iv.item_id) : ("Slot #" + std::to_string(sidx));
+        iv.item_name = st.known_id ? item_name(iv.item_id) : "Unknown Item";
+        iv.item_category = st.known_id ? item_category(iv.item_id) : "unknown";
         iv.count = st.count;
         iv.uses_observed = st.uses_observed;
         iv.equipped = (t.hand_slot == sidx);
-        iv.is_pack_slot = is_pack;
-        t.items.push_back(std::move(iv));
+        return iv;
     };
-    for (std::uint8_t sidx : t.inventory_slots) push_slot_view(sidx, false);
-    for (std::uint8_t sidx : t.pack_slots) push_slot_view(sidx, true);
+
+    t.items.clear();
+    t.items.reserve(4u);
+    for (std::size_t i = 0; i < 4u; ++i) {
+        t.items.push_back(make_slot_view(t.inventory_slots[i], false));
+    }
+
+    t.pack_items.clear();
+    if (t.has_backpack) {
+        t.pack_items.reserve(4u);
+        for (std::size_t i = 0; i < 4u; ++i) {
+            t.pack_items.push_back(make_slot_view(t.pack_slots[i], true));
+        }
+    }
 
     if (t.hand_slot != 0u && t.hand_slot != 0xFFu) {
         const RoomItemSlotState& hs = room.item_slots[t.hand_slot];
         t.equipped_item_id = hs.known_id ? static_cast<std::int32_t>(hs.item_id) : -1;
-        t.equipped_weapon = hs.known_id ? item_name(t.equipped_item_id) : ("Slot #" + std::to_string(t.hand_slot));
+        t.equipped_weapon = hs.known_id ? item_name(t.equipped_item_id) : "Equipped Item";
+        t.equipped_category = hs.known_id ? item_category(t.equipped_item_id) : "unknown";
         t.equipped_ammo = hs.count;
-        if (!in_bag(t.hand_slot)) {
-            push_slot_view(t.hand_slot, true);
-        }
     } else {
         t.equipped_item_id = -1;
         t.equipped_weapon = "Unarmed";
+        t.equipped_category = "unarmed";
         t.equipped_ammo = -1;
     }
 }
@@ -1081,8 +1415,51 @@ void WorldState::decode_char_msg(GameRoom& room, std::uint8_t player_slot, std::
         break;
     }
     case 10u: {
-        // Combine / reload + 4 main inventory slots (+0x06..+0x09 in both F1 [0x10B] and F2 [0x0CB])
+        // Combine / reload + 4 main inventory slots (+0x04..+0x05 combine pair, +0x06..+0x09 items[4])
         if (len >= 0x0Au) {
+            const std::uint8_t ca = msg[0x04u];
+            const std::uint8_t cb = msg[0x05u];
+            const std::uint16_t pair_key = static_cast<std::uint16_t>((static_cast<std::uint16_t>(ca) << 8) | cb);
+            if (ca != 0u && cb != 0u && ca != cb && pair_key != member->last_combine_pair) {
+                member->last_combine_pair = pair_key;
+                RoomItemSlotState& sa = room.item_slots[ca];
+                RoomItemSlotState& sb = room.item_slots[cb];
+                if (sa.known_id && sb.known_id) {
+                    auto weapon_cap = [](std::uint16_t wid) -> std::int16_t {
+                        switch (wid) {
+                        case 0x00: case 0x01: case 0x02: case 0x05: case 0x191:
+                        case 0xC8: case 0xC9: case 0xCA: case 0xD3: return 15;
+                        case 0x08: case 0xD1: return 20;
+                        case 0x190: case 0xD2: case 0x03: case 0xCB: case 0x0B: case 0x0C: return 7;
+                        case 0x04: case 0xCC: case 0x0D: return 6;
+                        case 0x07: case 0xCD: return 5;
+                        case 0x0A: case 0xCE: case 0x0E: case 0xCF: return 30;
+                        case 0x17: case 0x18: case 0x19: case 0x1B: return 12;
+                        case 0x20: return 1;
+                        default: return 0;
+                        }
+                    };
+                    const std::int16_t cap = weapon_cap(sa.item_id);
+                    if (cap > 0 && sb.count > 0) {
+                        const std::int16_t cur = std::max<std::int16_t>(0, sa.count);
+                        const std::int16_t add = std::min<std::int16_t>(static_cast<std::int16_t>(cap - cur), sb.count);
+                        if (add > 0) {
+                            sa.count = static_cast<std::int16_t>(cur + add);
+                            sb.count = static_cast<std::int16_t>(sb.count - add);
+                        }
+                    } else if (sa.item_id == 0x12Cu && sb.item_id == 0x12Cu) {
+                        sa.item_id = 0x12Fu; sa.count = 1; sb.count = 0;
+                    } else if ((sa.item_id == 0x12Cu && sb.item_id == 0x12Eu) || (sa.item_id == 0x12Eu && sb.item_id == 0x12Cu)) {
+                        sa.item_id = 0x131u; sa.count = 1; sb.count = 0;
+                    } else if ((sa.item_id == 0x12Cu && sb.item_id == 0x12Du) || (sa.item_id == 0x12Du && sb.item_id == 0x12Cu)) {
+                        sa.item_id = 0x132u; sa.count = 1; sb.count = 0;
+                    } else if ((sa.item_id == 0x12Fu && sb.item_id == 0x12Cu) || (sa.item_id == 0x12Cu && sb.item_id == 0x12Fu)) {
+                        sa.item_id = 0x130u; sa.count = 1; sb.count = 0;
+                    } else if ((sa.item_id == 0x131u && sb.item_id == 0x12Du) || (sa.item_id == 0x132u && sb.item_id == 0x12Eu)) {
+                        sa.item_id = 0x134u; sa.count = 1; sb.count = 0;
+                    }
+                }
+            }
             for (std::size_t i = 0; i < 4u; ++i) t.inventory_slots[i] = msg[0x06u + i];
         }
         break;
@@ -1230,9 +1607,16 @@ void WorldState::inspect_mcsls_inner_frame(GameRoom& room,
                 }
             }
         } else if (chan == 6u) {
-            // Scenario setup & lifecycle: msg 0 = RNG seed, msg 1 = player character/costume/NPC
+            // Scenario setup & lifecycle: msg 0 = RNG seed (seeds Item_LoadPlacesOnline!), msg 1 = character/costume/NPC
             if (msg.size() >= 8u && msg[0] == 0u) {
-                room.rng_seed = read_u16_le(&msg[6]);
+                const std::uint16_t new_seed = read_u16_le(&msg[6]);
+                if (!room.online_items_seeded || room.rng_seed != new_seed) {
+                    room.rng_seed = new_seed;
+                    const std::size_t n = populate_online_scenario_items(
+                        room.game, room.scenario_id, room.difficulty, new_seed, room.item_slots);
+                    if (n > 0u) room.online_items_seeded = true;
+                    for (auto& m : room.members) refresh_member_derived_telemetry(room, m);
+                }
             } else if (msg.size() >= 8u && msg[0] == 1u) {
                 const std::uint8_t pslot = msg[4];
                 const std::uint8_t char_id = msg[5];
@@ -1247,7 +1631,7 @@ void WorldState::inspect_mcsls_inner_frame(GameRoom& room,
                         if (char_id < 8u) t.character_id = static_cast<std::int16_t>(char_id);
                         t.costume = costume;
                         t.npc_model = npc_mdl;
-                        t.max_hp = character_default_max_hp(t.character_id);
+                        t.max_hp = character_default_max_hp(t.character_id, room.game, room.hp_handicap);
                         if (t.hp <= 0) t.hp = t.max_hp;
                         refresh_member_derived_telemetry(room, *m);
                     }

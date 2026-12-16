@@ -1300,6 +1300,8 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
                     if (!any_still_in_game) {
                         rm->room_stat &= ~0x40000000u;
                         rm->jp_status = 3u;
+                        rm->match_started_ms = 0u;
+                        rm->departed_members.clear();
                     }
                 }
                 // When returning from gameplay via 0x005843E0 (param == 0xF7E00001), detach room cleanly so the
