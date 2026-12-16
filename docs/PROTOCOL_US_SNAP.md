@@ -30,9 +30,15 @@ Static analysis of the MIPS R5900 code establishes three critical facts required
 
 ## 3. `regweb` Account Mini-Browser (`TCP :80`)
 
-`http://regweb.reo.capcom.sf.yav4.com/reweb/index.jsp` is opened only when the user selects Account Registration or Edit Account in the UI; normal login goes straight to `:10127` then `:9090`.
-- Supports HTTP/1.0 `GET` and `POST` (`application/x-www-form-urlencoded`) and HTML 3.2 forms (`<FORM>`, `<INPUT TYPE="TEXT|PASSWORD|SUBMIT|HIDDEN">`, `<!--INPUT-ID-->`, `<!--INPUT-PWD-->`).
-- Navigating or redirecting (`<META HTTP-EQUIV="REFRESH" CONTENT="0;URL=lbs://exit?user-id=NAME&connection-id=PASS">`) to any `lbs://` URI copies `user-id` and `connection-id` into the client's SNAP credential buffer and closes the mini-browser cleanly.
+`http://regweb.reo.capcom.sf.yav4.com/reweb/index.jsp` is opened when the user selects Account Registration or Edit Account (or before SNAP login when no User ID is saved at `0x0038D800` in File 1 / File 2 Memory Card data, which greys out the **"Go Online"** button at `0x00607FE4..0x00607FF4`).
+- Supports HTTP/1.0 `GET` and `POST` (`application/x-www-form-urlencoded`) and uppercase HTML 3.2 forms (`<FORM METHOD="POST" ACTION="/reweb/register">`, `<INPUT TYPE="TEXT|PASSWORD|SUBMIT">`, `<!--INPUT-ID-->`, `<!--INPUT-PWD-->`, `<!--<GAME-STYLE>"BACK=ON:AMUSA_MENU_BACK"</GAME-STYLE>-->`).
+- Note: Capcom's `<META HTTP-EQUIV="REFRESH">` parser (`tagAct_303`/`tagAct_304`) reads `CONTENT="0"` and `URL="..."` as separate attributes rather than `CONTENT="0;URL=..."`, and `lbs://` links do **not** populate the US/PAL SNAP credential buffer (`0x008A6540` in F1 / `0x008A6950` in F2).
+- **Verified US & PAL Credential Capture & Exit Sequence (`SLUS_207.65` `0x005ACE5C`, `0x005AD0EC..0x005AD154`, `0x00597024..0x00597124`; `SLUS_209.84` `0x005C726C..0x005C72D4`; `SLES_533.19` `0x005E7514..0x005E7564`)**:
+  1. Emit **`<!--AM-USA-COMP-SIGNUP-->`** first so `Html_Comment` sets `gHtml->pageKind = 37` (`0x25`) on `HTML_PASS_DRAW` without opening the JP MMBB modal.
+  2. Emit **`<!--INPUT-IDS-->{username}<!--INPUT-IDE-->`**: at `<!--INPUT-IDS-->`, `gHtml->cur` points to `"INPUT-IDS-->..."`; `Html_Comment` computes `s1 = gHtml->cur + gPageCommentKeywords[INPUT_IDS].size (10) + 2 = gHtml->cur + 12` (skipping the exact 12 bytes `"INPUT-IDS-->"`), finds `end = strstr(gHtml->cur, "<!--INPUT-IDE-->")`, copies `min(end - s1, 15)` bytes, and calls `Form_SetLoginId` (`0x0059FB00` F1 / `0x005B9F70` F2) to populate `0x008A6540` / `0x008A6950`.
+  3. Render `<A HREF="AMUSA_GAME_BACK">Continue to Login</A>` and `<A HREF="AMUSA_MENU_BACK">Return to Menu</A>`:
+     - `AMUSA_GAME_BACK` sets browser `exit_code` (`0x0067DA98`) `= 2` and closes the browser; `0x00608488..0x006086CC` sees `0x008A6540[0] != '\0'` and `exit_code == 2`, copies the ID into `0x0038D800` and `0x008A64F0`, saves to Memory Card, **enables "Go Online"**, and returns directly to the SNAP login prompt.
+     - `AMUSA_MENU_BACK` sets `exit_code = 1` and returns cleanly to the Network Menu.
 
 ## 4. `app01.reo.capcom.sf.yav4.com:10127` Pre-Lobby TCP Gate
 

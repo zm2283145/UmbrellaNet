@@ -6,6 +6,10 @@ $ErrorActionPreference = 'Stop'
 $workspace = (Split-Path -Parent $PSScriptRoot) -replace '^\\\\\?\\', ''
 Set-Location -LiteralPath $workspace
 $build = Join-Path $workspace "build\$Configuration"
+$localTmp = Join-Path $workspace "build\tmp"
+New-Item -ItemType Directory -Force -Path $localTmp | Out-Null
+$env:TEMP = $localTmp
+$env:TMP = $localTmp
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $useMsvc = $false

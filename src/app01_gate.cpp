@@ -144,6 +144,7 @@ void App01Gate::send_packet(ClientSession& sess,
 }
 
 std::string App01Gate::notice_body_for_path(std::string_view path) const {
+    if (path.find("TOP_INFOR") == std::string_view::npos) return {};
     if (path.starts_with("04/") || path.starts_with("06/")) return opts_.f2_top_infor;
     return opts_.f1_top_infor;
 }
@@ -222,13 +223,8 @@ void App01Gate::handle_packet(ClientSession& sess,
             if (auto p = decode_minamioh_str(body, off, sess.salt, seq)) path = *p;
         }
         const std::string content = notice_body_for_path(path);
-        if (content.empty()) {
-            const std::uint8_t none[1] = {0x00u};
-            send_packet(sess, 0x02u, 0x61u, 0x01u, seq, 0, none);
-            return;
-        }
         std::vector<std::uint8_t> out;
-        out.push_back(0x01u);      // exists = 1
+        out.push_back(0x01u);      // exists = 1 (0x00 triggers -62 in SLUS_207.65; size=0 skips 0x61,0x02)
         append_u32_be(out, 0u);    // flags = 0
         append_minamioh_str(out, path, sess.salt, seq);
         append_u32_be(out, static_cast<std::uint32_t>(content.size()));
@@ -265,8 +261,15 @@ void App01Gate::handle_packet(ClientSession& sess,
         return;
     }
 
-    // 6. (0x64, 0x01..0x04) EULA Check -> [u16_be 0] uses built-in disc EULA
+    // 6. (0x64, 0x01..0x04) EULA Check -> [u16_be 0] uses built-in disc EULA;
+    // (0x64, 0x02) chunked EULA read expects [u16_be idx][u32_be offset][minamioh_blob].
     if (major == 0x64u && pkt_type == 0x01u) {
+        if (minor == 0x02u && body.size() >= 6u) {
+            std::vector<std::uint8_t> out(body.begin(), body.begin() + 6u);
+            append_minamioh_str(out, "", sess.salt, seq);
+            send_packet(sess, 0x02u, 0x64u, 0x02u, seq, 0, out);
+            return;
+        }
         const std::uint8_t zero16[2] = {0x00u, 0x00u};
         send_packet(sess, 0x02u, 0x64u, minor, seq, 0, zero16);
         return;

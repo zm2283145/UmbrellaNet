@@ -57,6 +57,31 @@ std::map<std::string, std::string> parse_form_kv(std::string_view qs) {
     return kv;
 }
 
+std::string trim_ascii(std::string_view s) {
+    std::size_t b = 0;
+    std::size_t e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return std::string(s.substr(b, e - b));
+}
+
+bool is_valid_regweb_id(std::string_view s) {
+    if (s.empty() || s.size() > 14u) return false;
+    for (unsigned char c : s) {
+        if (c <= 0x20u || c >= 0x7Fu) return false;
+        if (c == '<' || c == '>' || c == '"' || c == '&' || c == '@') return false;
+    }
+    return true;
+}
+
+bool is_valid_regweb_password(std::string_view s) {
+    if (s.empty() || s.size() > 14u) return false;
+    for (unsigned char c : s) {
+        if (c < 0x20u || c >= 0x7Fu) return false;
+    }
+    return true;
+}
+
 std::string html_escape(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -208,10 +233,11 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
     if (path == "/reweb/index.jsp" || path == "/reweb/" || path == "/") {
         const std::string html =
             "<HTML><HEAD><TITLE>UmbrellaNet Account Registration</TITLE></HEAD>"
+            "<!--<GAME-STYLE>\"BACK=ON:AMUSA_MENU_BACK\"</GAME-STYLE>-->"
             "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66CCFF\">"
             "<CENTER><H3>UMBRELLANET ACCOUNT PORTAL</H3>"
             "<P>Create or update your Resident Evil Outbreak SNAP login:</P>"
-            "<FORM ACTION=\"/reweb/register\" METHOD=\"POST\">"
+            "<FORM METHOD=\"POST\" ACTION=\"/reweb/register\">"
             "<TABLE BORDER=\"0\" CELLPADDING=\"4\">"
             "<TR><TD>User ID:</TD><TD><!--INPUT-ID-->"
             "<INPUT TYPE=\"TEXT\" NAME=\"username\" SIZE=\"16\" MAXLENGTH=\"14\"></TD></TR>"
@@ -219,38 +245,54 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
             "<INPUT TYPE=\"PASSWORD\" NAME=\"password\" SIZE=\"16\" MAXLENGTH=\"14\"></TD></TR>"
             "<TR><TD COLSPAN=\"2\" ALIGN=\"CENTER\">"
             "<INPUT TYPE=\"SUBMIT\" NAME=\"submit\" VALUE=\"Save Account\"></TD></TR>"
-            "</TABLE></FORM></CENTER></BODY></HTML>";
+            "</TABLE></FORM>"
+            "<P><A HREF=\"AMUSA_MENU_BACK\">Return to Menu</A></P>"
+            "</CENTER></BODY></HTML>";
         send_http(conn_id, 200, "OK", "text/html", html, true);
         return;
     }
     if (path == "/reweb/register") {
         auto kv = parse_form_kv(method == "POST" ? body : query);
-        const std::string user = kv["username"];
+        const std::string user = trim_ascii(kv["username"]);
         const std::string pass = kv["password"];
-        if (user.empty() || pass.empty()) {
+        if (!is_valid_regweb_id(user) || !is_valid_regweb_password(pass)) {
             send_http(conn_id,
                       200,
                       "OK",
                       "text/html",
-                      "<HTML><BODY BGCOLOR=\"#000000\" TEXT=\"#FF6666\"><CENTER>"
-                      "<P>Username and password are required (1-14 chars).</P>"
-                      "<A HREF=\"/reweb/index.jsp\">Back</A></CENTER></BODY></HTML>",
+                      "<HTML><HEAD><TITLE>Registration Error</TITLE></HEAD>"
+                      "<!--<GAME-STYLE>\"BACK=ON:AMUSA_MENU_BACK\"</GAME-STYLE>-->"
+                      "<BODY BGCOLOR=\"#000000\" TEXT=\"#FF6666\" LINK=\"#66CCFF\"><CENTER>"
+                      "<P>Enter a valid ASCII User ID (1-14 chars, no spaces) and Password (1-14 chars).</P>"
+                      "<P><A HREF=\"/reweb/index.jsp\">Back</A></P>"
+                      "<P><A HREF=\"AMUSA_MENU_BACK\">Return to Menu</A></P>"
+                      "</CENTER></BODY></HTML>",
                       true);
             return;
         }
         world_.register_or_update_account(user, pass);
-        // lbs://exit?user-id=...&connection-id=... auto-populates the PS2 SNAP credential buffer and exits browser!
+        // Verified against SLUS_207.65 (0x005ACE5C, 0x005AD0EC..0x005AD154, 0x00597024..0x00597124),
+        // SLUS_209.84 (0x005C726C..0x005C72D4), and SLES_533.19 (0x005E7514..0x005E7564):
+        // 1. <!--AM-USA-COMP-SIGNUP--> sets gHtml->pageKind = 37 (0x25) without opening the JP modal.
+        // 2. <!--INPUT-IDS-->{user}<!--INPUT-IDE--> triggers keyword 9: Html_Comment computes
+        //    s1 = gHtml->cur + 10 + 2 = gHtml->cur + 12 (skipping exact 12B "INPUT-IDS-->") up to
+        //    strstr(cur, "<!--INPUT-IDE-->") and calls Form_SetLoginId(buf) -> writes 0x008A6540 / 0x008A6950.
+        // 3. Clicking <A HREF="AMUSA_GAME_BACK"> sets exit_code (0x0067DA98) = 2, causing 0x00608488..0x006086CC
+        //    to copy 0x008A6540 -> 0x0038D800 + 0x008A64F0, save to Memory Card, and unlock "Go Online".
         const std::string escaped_u = html_escape(user);
-        const std::string escaped_p = html_escape(pass);
         const std::string html =
-            "<HTML><HEAD><!--COMP-SIGNUP-->"
-            "<META HTTP-EQUIV=\"REFRESH\" CONTENT=\"1;URL=lbs://exit?user-id=" +
-            escaped_u + "&connection-id=" + escaped_p + "\"></HEAD>"
-            "<BODY BGCOLOR=\"#000000\" TEXT=\"#66FF99\"><CENTER>"
-            "<H3>Account Saved</H3><P>User: " +
-            escaped_u + "</P>"
-            "<A HREF=\"lbs://exit?user-id=" +
-            escaped_u + "&connection-id=" + escaped_p + "\">Return to Game Login</A>"
+            "<HTML><HEAD><!--AM-USA-COMP-SIGNUP--><!--INPUT-IDS-->" +
+            user +
+            "<!--INPUT-IDE-->"
+            "<TITLE>Account Saved</TITLE></HEAD>"
+            "<!--<GAME-STYLE>\"BACK=ON:AMUSA_MENU_BACK\"</GAME-STYLE>-->"
+            "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66FF99\"><CENTER>"
+            "<H3>ACCOUNT SAVED</H3>"
+            "<P>User ID: " +
+            escaped_u +
+            "</P>"
+            "<P><A HREF=\"AMUSA_GAME_BACK\">Continue to Login</A></P>"
+            "<P><A HREF=\"AMUSA_MENU_BACK\">Return to Menu</A></P>"
             "</CENTER></BODY></HTML>";
         send_http(conn_id, 200, "OK", "text/html", html, true);
         return;

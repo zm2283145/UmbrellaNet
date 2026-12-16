@@ -583,12 +583,30 @@ void test_end_to_end_server_and_cross_region_bridge() {
     // 2. Test US/PAL app01:10127 pre-lobby walkthrough for both File 1 & File 2
     test_app01_f1_and_f2_walkthrough(ports.app01_tcp_port);
 
-    // 3. Test US regweb mini-browser registration + direct Blowfish SNAP login + PAL auto-register login
+    // 3. Test US regweb mini-browser index + registration (SLUS_207.65 0x005AD0EC..0x005AD154 pointer math!)
     {
+        const std::string idx_resp = http_request(ports.http_port, "GET", "/reweb/index.jsp");
+        REQUIRE(idx_resp.find("<A HREF=\"AMUSA_MENU_BACK\">") != std::string::npos);
+        REQUIRE(idx_resp.find("<!--<GAME-STYLE>\"BACK=ON:AMUSA_MENU_BACK\"</GAME-STYLE>-->") != std::string::npos);
+
         const std::string reg_resp =
             http_request(ports.http_port, "POST", "/reweb/register", "username=kevin&password=rpd1998");
-        REQUIRE(reg_resp.find("<!--COMP-SIGNUP-->") != std::string::npos);
-        REQUIRE(reg_resp.find("lbs://exit?user-id=kevin&connection-id=rpd1998") != std::string::npos);
+        const std::size_t usa_kw = reg_resp.find("<!--AM-USA-COMP-SIGNUP-->");
+        const std::size_t ids_tag = reg_resp.find("<!--INPUT-IDS-->");
+        REQUIRE(usa_kw != std::string::npos && ids_tag != std::string::npos && usa_kw < ids_tag);
+
+        // Reproduce exact SLUS_207.65 / SLUS_209.84 / SLES_533.19 Html_Comment pointer arithmetic:
+        // gHtml->cur starts right after "<!--" (ids_tag + 4); s1 = cur + 10 + 2 = cur + 12; end = strstr(cur, "<!--INPUT-IDE-->")
+        const std::size_t cur_pos = ids_tag + 4u;
+        const std::size_t s1_pos = cur_pos + 10u + 2u;
+        const std::size_t ide_pos = reg_resp.find("<!--INPUT-IDE-->", cur_pos);
+        REQUIRE(ide_pos != std::string::npos && ide_pos > s1_pos);
+        const std::string extracted_id = reg_resp.substr(s1_pos, std::min<std::size_t>(ide_pos - s1_pos, 15u));
+        REQUIRE(extracted_id == "kevin");
+
+        REQUIRE(reg_resp.find("<A HREF=\"AMUSA_GAME_BACK\">") != std::string::npos);
+        REQUIRE(reg_resp.find("<A HREF=\"AMUSA_MENU_BACK\">") != std::string::npos);
+        REQUIRE(reg_resp.find("HTTP-EQUIV=\"REFRESH\"") == std::string::npos);
     }
 
     SnapClientHelper us_host;
