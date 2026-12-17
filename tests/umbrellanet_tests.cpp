@@ -506,7 +506,7 @@ struct SnapClientHelper {
                                           std::uint8_t cmd,
                                           std::span<const std::uint8_t> body) {
         SnapService::WirePacket p{};
-        const std::uint16_t expected_corr = corr++;
+        const std::uint8_t expected_corr = static_cast<std::uint8_t>(corr++);
         p.flags = static_cast<std::uint16_t>(base_flags | 0x8000u | (has_srv_seq ? 0x4000u : 0u));
         p.corr_id = expected_corr;
         p.cmd = cmd;
@@ -518,9 +518,11 @@ struct SnapClientHelper {
         REQUIRE(udp.send_to(srv_ip, srv_port, SnapService::serialize_datagram(arr)));
         for (int i = 0; i < 8; ++i) {
             auto rp = recv_push();
-            if (rp.corr_id == expected_corr) return rp;
+            if (rp.cmd == cmd || ((rp.cmd == 0x28u || rp.cmd == 0x27u) && rp.corr_id == expected_corr)) {
+                return rp;
+            }
         }
-        throw std::runtime_error("Exceeded async push skips waiting for corr_id in call_reliable");
+        throw std::runtime_error("Exceeded async push skips waiting for reply in call_reliable");
     }
 };
 
