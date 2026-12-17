@@ -32,7 +32,7 @@ inline constexpr std::array<const char*, 6> kRequiredDnsHostnames = {
 
 inline constexpr const char* kSupportedDiscordFields =
     "status,server_region,town,area,room_name,scenario,difficulty,friendly_fire,"
-    "max_agents,agents_count,host,roster,game_region,password,runtime,end_reason";
+    "nightmare,infinity,max_agents,agents_count,host,players_only,roster,game_region,password,runtime,end_reason";
 
 // Standalone mirror of omega::online::ServerConfig::GameModuleConfig so UmbrellaNet builds cleanly
 // both standalone and when included inside OpenMedius.
@@ -105,8 +105,19 @@ inline DiscordCardConfigT make_discord_card(std::string_view game_id) {
         {"room_name", "Room", true, true},
         {"scenario", "Scenario", true, true},
         {"difficulty", "Difficulty", true, true},
+        {"friendly_fire", "Friendly Fire", false, true},
+        {"nightmare", "Nightmare", false, true},
+        {"infinity", "Infinity", false, true},
+        {"server_region", "Server Region", false, true},
+        {"game_region", "Game Region", false, true},
+        {"max_agents", "Max Survivors", false, true},
         {"agents_count", "Survivors", true, true},
+        {"host", "Host", false, false},
+        {"players_only", "Survivors List", false, false},
         {"roster", "Roster", true, false},
+        {"password", "Password", false, true},
+        {"runtime", "Session Time", true, true},
+        {"end_reason", "Match Result", false, true},
     };
     return card;
 }
@@ -136,6 +147,13 @@ public:
         : opts_(std::move(opts)), log_(std::move(log)) {}
 
     // Synchronizes reobf1 / reobf2 enabled flags from OpenMedius's ServerConfig::game_modules vector.
+    ~EmbeddedHost() { stop(); }
+
+    EmbeddedHost(const EmbeddedHost&) = delete;
+    EmbeddedHost& operator=(const EmbeddedHost&) = delete;
+    EmbeddedHost(EmbeddedHost&&) noexcept = default;
+    EmbeddedHost& operator=(EmbeddedHost&&) noexcept = default;
+
     template <typename GameModuleConfigRange>
     void sync_from_modules(const GameModuleConfigRange& modules) {
         for (const auto& mod : modules) {

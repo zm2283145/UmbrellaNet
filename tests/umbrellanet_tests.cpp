@@ -506,8 +506,9 @@ struct SnapClientHelper {
                                           std::uint8_t cmd,
                                           std::span<const std::uint8_t> body) {
         SnapService::WirePacket p{};
+        const std::uint16_t expected_corr = corr++;
         p.flags = static_cast<std::uint16_t>(base_flags | 0x8000u | (has_srv_seq ? 0x4000u : 0u));
-        p.corr_id = corr++;
+        p.corr_id = expected_corr;
         p.cmd = cmd;
         p.session_id = session_id;
         p.seq = rel_seq++;
@@ -515,7 +516,11 @@ struct SnapClientHelper {
         p.payload.assign(body.begin(), body.end());
         const SnapService::WirePacket arr[1] = {p};
         REQUIRE(udp.send_to(srv_ip, srv_port, SnapService::serialize_datagram(arr)));
-        return recv_push();
+        for (int i = 0; i < 8; ++i) {
+            auto rp = recv_push();
+            if (rp.corr_id == expected_corr) return rp;
+        }
+        throw std::runtime_error("Exceeded async push skips waiting for corr_id in call_reliable");
     }
 };
 
@@ -710,9 +715,9 @@ void test_end_to_end_server_and_cross_region_bridge() {
         const auto rj = pal_peer.call_reliable(0u, 0x06u, jrm);
         REQUIRE(rj.cmd == 0x28u && read_u32_be(rj.payload.data() + 4u) == room_oid);
 
-        const auto host_push = recv_snap_packets(us_host.udp);
-        REQUIRE(host_push[0].cmd == 0x06u && host_push[0].payload.size() == 264u);
-        REQUIRE(host_push[0].session_id == pal_peer.user_id);
+        const auto host_push = us_host.recv_push();
+        REQUIRE(host_push.cmd == 0x06u && host_push.payload.size() == 264u);
+        REQUIRE(host_push.session_id == pal_peer.user_id);
     }
 
     // Test cmd 0x10 Waiting-Room Unicast relay (verifying hdr.session_id == sender_user_id!)
@@ -730,8 +735,8 @@ void test_end_to_end_server_and_cross_region_bridge() {
         const SnapService::WirePacket a10[1] = {p10};
         REQUIRE(us_host.udp.send_to(us_host.srv_ip, us_host.srv_port, SnapService::serialize_datagram(a10)));
 
-        const auto rx10 = recv_snap_packets(pal_peer.udp);
-        REQUIRE(rx10[0].cmd == 0x10u && rx10[0].session_id == us_host.user_id);
+        const auto rx10 = pal_peer.recv_push();
+        REQUIRE(rx10.cmd == 0x10u && rx10.session_id == us_host.user_id);
     }
 
     // 4. JP File 2 Client logs into KDDI CRS -> cnLBS -> joins the SAME room -> launches match -> GSLOGIN!
@@ -860,7 +865,7 @@ void test_end_to_end_server_and_cross_region_bridge() {
         const auto r0d = us_host.call_reliable(0u, 0x0Du, en1);
         REQUIRE(r0d.cmd == 0x28u && read_u32_be(r0d.payload.data()) == 0x0Du);
         // Drain cmd 0x0C push on pal_peer
-        (void)recv_snap_packets(pal_peer.udp);
+        (void)pal_peer.recv_push();
     }
 
     // 5. Connect JP TCP Game Relay & verify bidirectional cross-region mcsls bridging!
@@ -892,8 +897,8 @@ void test_end_to_end_server_and_cross_region_bridge() {
         REQUIRE(us_host.udp.send_to(us_host.srv_ip, us_host.srv_port, SnapService::serialize_datagram(a_mcs)));
 
         // PAL SNAP peer receives raw 38B inner mcsls record via SNAP cmd 0x0F
-        const auto pal_rx = recv_snap_packets(pal_peer.udp);
-        REQUIRE(pal_rx[0].cmd == 0x0Fu && pal_rx[0].payload == inner38);
+        const auto pal_rx = pal_peer.recv_push();
+        REQUIRE(pal_rx.cmd == 0x0Fu && pal_rx.payload == inner38);
 
         // JP TCP peer receives 41B (0x29) 0x70-padded outer mcsls frame!
         const auto jp_rx41 = gs.recv_exact(41u);
@@ -910,8 +915,8 @@ void test_end_to_end_server_and_cross_region_bridge() {
         REQUIRE(jp_frags.size() == 2u && jp_frags[0][0] == 200u && (jp_frags[0][1] & 0xF0u) == 0x50u);
         for (const auto& f : jp_frags) gs.send_all(f);
 
-        const auto us_rx_big = recv_snap_packets(us_host.udp);
-        REQUIRE(us_rx_big[0].cmd == 0x0Fu && us_rx_big[0].payload == big_inner);
+        const auto us_rx_big = us_host.recv_push();
+        REQUIRE(us_rx_big.cmd == 0x0Fu && us_rx_big.payload == big_inner);
 
         // 5c. Check /api/status JSON & EmbeddedHost::snapshot() while match is live
         const auto snap = host.snapshot();
@@ -945,7 +950,24 @@ void test_end_to_end_server_and_cross_region_bridge() {
         const auto f2_card = openmedius::make_discord_card<DiscordCardStub>("reobf2");
         REQUIRE(f1_card.title_us.find("Resident Evil Outbreak (") != std::string::npos);
         REQUIRE(f2_card.title_us.find("File #2") != std::string::npos);
-        REQUIRE(f1_card.fields.size() == 8u);
+        REQUIRE(f1_card.fields.size() == 19u);
+        const auto f1_mod = openmedius::make_reobf1_module();
+        const auto f2_mod = openmedius::make_reobf2_module();
+        REQUIRE(f1_mod.supported_fields.find("nightmare") != std::string::npos);
+        REQUIRE(f1_mod.supported_fields.find("infinity") != std::string::npos);
+        REQUIRE(f1_mod.supported_fields.find("players_only") != std::string::npos);
+        REQUIRE(f2_mod.supported_fields.find("runtime") != std::string::npos);
+        bool runtime_enabled = false;
+        bool has_nightmare = false;
+        bool has_infinity = false;
+        bool has_players_only = false;
+        for (const auto& f : f1_card.fields) {
+            if (f.id == "runtime" && f.enabled) runtime_enabled = true;
+            if (f.id == "nightmare") has_nightmare = true;
+            if (f.id == "infinity") has_infinity = true;
+            if (f.id == "players_only") has_players_only = true;
+        }
+        REQUIRE(runtime_enabled && has_nightmare && has_infinity && has_players_only);
 
         SnapClientHelper f1_us;
         f1_us.open(ports.snap_udp_port);
@@ -1292,14 +1314,14 @@ void test_end_to_end_server_and_cross_region_bridge() {
         std::vector<std::uint8_t> jr_tel(24u, 0u);
         write_u32_be(jr_tel.data(), tel_rm_oid);
         REQUIRE(yoko_cli.call_reliable(0u, 0x06u, jr_tel).cmd == 0x28u);
-        (void)recv_snap_packets(kevin_cli.udp);  // drain cmd 0x06 join push
+        (void)kevin_cli.recv_push();  // drain & ACK cmd 0x06 join push
 
         // Seed ground ItemSlot #12 as Shotgun (0x0B) with 7 shells
         REQUIRE(host.raw_server()->seed_room_item_slot(tel_rm_oid, 12u, 0x0Bu, 7));
 
         const std::uint8_t en1[4] = {0, 0, 0, 1};
         REQUIRE(kevin_cli.call_reliable(0u, 0x0Du, en1).cmd == 0x28u);
-        (void)recv_snap_packets(yoko_cli.udp);  // drain cmd 0x0C push
+        (void)yoko_cli.recv_push();  // drain & ACK cmd 0x0C push
 
         // Build inner mcsls frame from Kevin (slot 0) containing:
         //  - Chan 6 msg 0: RNG seed 0xBEEF
@@ -1351,8 +1373,8 @@ void test_end_to_end_server_and_cross_region_bridge() {
         REQUIRE(kevin_cli.udp.send_to(kevin_cli.srv_ip, kevin_cli.srv_port, SnapService::serialize_datagram(arr_tel)));
 
         // Yoko MUST receive the EXACT inner_tel bytes with zero mutation!
-        const auto yoko_rx = recv_snap_packets(yoko_cli.udp);
-        REQUIRE(yoko_rx[0].cmd == 0x0Fu && yoko_rx[0].payload == inner_tel);
+        const auto yoko_rx = yoko_cli.recv_push();
+        REQUIRE(yoko_rx.cmd == 0x0Fu && yoko_rx.payload == inner_tel);
 
         // Verify live telemetry in ServerSnapshot AND /api/status JSON!
         const auto snap_tel = host.snapshot();
