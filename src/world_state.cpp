@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <set>
 #include <sstream>
 
@@ -374,6 +375,176 @@ std::vector<std::uint8_t> WorldState::build_jp_f2_plaza_table_bytes() const {
     return buf;
 }
 
+std::vector<std::uint8_t> WorldState::build_f1_netbio_file0() {
+    // Verified against SLUS_207.65 netwk 0x0057FB10..0x0057FD0C & 0x00578B84..0x00578BC8:
+    //   +0x0000..+0x0D7F: 48 scenario records * 72 (0x48) bytes = 3,456 bytes
+    //     +0x00: u8 enabled (1)
+    //     +0x01: u8 sprite_idx (0..4 -> 95 + sprite_idx at 0x005D05E8)
+    //     +0x02: u8 stage_id (1..5 -> scenario ID)
+    //     +0x03..+0x43: char title[65]
+    //     +0x44..+0x47: int32_le desc_offset (< 0 disables slot; >= 0 offset into +0x0E08 pool)
+    //   +0x0D83: u8 mode_flag (1)
+    //   +0x0DA8..+0x0E07: 3 * 32-byte area prefix labels ("AREA")
+    //   +0x0E08..: NUL-terminated <BODY>...<END> scenario descriptions
+    struct F1ScenDef {
+        std::uint8_t slot;
+        std::uint8_t sprite;
+        std::uint8_t stage;
+        const char* title;
+        const char* desc;
+    };
+    static constexpr F1ScenDef kScens[5] = {
+        {1u, 0u, 1u, "Outbreak", "<BODY>Escape from J's Bar through the zombie-overrun streets of Raccoon City.<END>"},
+        {2u, 1u, 2u, "Below Freezing Point", "<BODY>Navigate the frozen underground Umbrella laboratory and restore power.<END>"},
+        {3u, 2u, 3u, "The Hive", "<BODY>Survive the leech-infested Raccoon General Hospital and find a way out.<END>"},
+        {4u, 3u, 4u, "Hellfire", "<BODY>Escape the burning Apple Inn before the entire building collapses.<END>"},
+        {5u, 4u, 5u, "Decisions, Decisions", "<BODY>Infiltrate Raccoon University to synthesize Daylight before dawn.<END>"},
+    };
+
+    std::vector<std::uint8_t> buf(0x0E08u, 0u);
+    for (std::size_t s = 0; s < 48u; ++s) {
+        std::uint8_t* rec = buf.data() + s * 72u;
+        // Mark all 48 slots disabled (-1) by default
+        rec[0x44] = 0xFFu;
+        rec[0x45] = 0xFFu;
+        rec[0x46] = 0xFFu;
+        rec[0x47] = 0xFFu;
+    }
+
+    for (const auto& sc : kScens) {
+        std::uint8_t* rec = buf.data() + static_cast<std::size_t>(sc.slot) * 72u;
+        rec[0x00] = 1u;
+        rec[0x01] = sc.sprite;
+        rec[0x02] = sc.stage;
+        const std::size_t tlen = std::min<std::size_t>(std::strlen(sc.title), 64u);
+        std::memcpy(rec + 0x03u, sc.title, tlen);
+
+        const std::uint32_t doff = static_cast<std::uint32_t>(buf.size() - 0x0E08u);
+        rec[0x44] = static_cast<std::uint8_t>(doff & 0xFFu);
+        rec[0x45] = static_cast<std::uint8_t>((doff >> 8) & 0xFFu);
+        rec[0x46] = static_cast<std::uint8_t>((doff >> 16) & 0xFFu);
+        rec[0x47] = static_cast<std::uint8_t>((doff >> 24) & 0xFFu);
+
+        const std::size_t dlen = std::strlen(sc.desc);
+        buf.insert(buf.end(), reinterpret_cast<const std::uint8_t*>(sc.desc),
+                   reinterpret_cast<const std::uint8_t*>(sc.desc) + dlen + 1u);
+    }
+
+    buf[0x0D83u] = 1u;
+    for (std::size_t k = 0; k < 3u; ++k) {
+        std::memcpy(buf.data() + 0x0DA8u + k * 32u, "AREA", 4u);
+    }
+    return buf;
+}
+
+std::vector<std::uint8_t> WorldState::build_f1_netbio_file1() {
+    // Verified against SLUS_207.65 netwk 0x0058A630..0x0058A880:
+    //   +0x00..+0x03: u8 editable[4] -> No. of Players (2/3/4), Waiting Time (5/10/15/30m), Difficulty (E/N/H/VH), Friendly Fire (Off/On)
+    //   +0x07:        u8 show_friendly_fire (non-zero -> 4 rules, 0 -> 3 rules)
+    //   +0x08..+0x0B: u8 default_opt[4] -> {2='4 players', 3='30 min', 1='NORMAL', 0='Off'}
+    //   +0x12..+0x13: int16_le (0)
+    //   +0x14:        u8 editable_room_name (1)
+    //   +0x15:        u8 editable_password (1)
+    //   +0x16..+0x24: char default_room_name[15]
+    //   +0x25..+0x3F: char default_password[27]
+    std::vector<std::uint8_t> buf(64u, 0u);
+    buf[0x00] = 1u;
+    buf[0x01] = 1u;
+    buf[0x02] = 1u;
+    buf[0x03] = 1u;
+    buf[0x07] = 1u;
+    buf[0x08] = 2u;  // '4' players
+    buf[0x09] = 3u;  // '30 min'
+    buf[0x0A] = 1u;  // 'NORMAL'
+    buf[0x0B] = 0u;  // Friendly Fire 'Off'
+    buf[0x14] = 1u;  // Editable room name
+    buf[0x15] = 1u;  // Editable password
+    std::memcpy(buf.data() + 0x16u, "OUTBREAK ROOM", 13u);
+    return buf;
+}
+
+std::vector<std::uint8_t> WorldState::build_f2_netbio_blob() const {
+    // Verified against SLUS_209.84 netwk 0x005F48D8 & 0x005A2800..0x005A34A0:
+    // Exact 6,012-byte (0x177C) Area + Titled/Quick-Start Room-Rule Configuration Blob:
+    //   +0x0000..+0x12E7: 10 Area records * 484 (0x1E4) bytes = 4,840 bytes
+    //   +0x12E8..+0x12FB: 20 reserved header/separator bytes = 4,860 (0x12FC)
+    //   +0x12FC..+0x177B: 4 custom rule definitions * 288 (0x120) bytes = 1,152 bytes -> total 6,012 bytes!
+    std::vector<std::uint8_t> buf(6012u, 0u);
+
+    auto write_custom_rule = [&](std::size_t idx, const char* label, const char* opt0, const char* opt1) {
+        std::uint8_t* dst = buf.data() + 0x12FCu + idx * 288u;
+        std::memcpy(dst, label, std::min<std::size_t>(std::strlen(label), 30u));
+        dst[31] = 2u;
+        std::memcpy(dst + 32u, opt0, std::min<std::size_t>(std::strlen(opt0), 31u));
+        std::memcpy(dst + 64u, opt1, std::min<std::size_t>(std::strlen(opt1), 31u));
+    };
+    write_custom_rule(0u, "Nightmare", "Off", "On");
+    write_custom_rule(1u, "Infinity", "Off", "On");
+    write_custom_rule(2u, "Friendly Fire+", "Normal", "Strict");
+    write_custom_rule(3u, "Cross-Region", "Enabled", "SNAP Only");
+
+    for (std::size_t i = 0; i < 10u; ++i) {
+        std::uint8_t* rec = buf.data() + i * 484u;
+        const std::string title = (i < f2_plazas_.size()) ? f2_plazas_[i].display_name : ("AREA " + std::to_string(i + 1u));
+        const std::string desc = (i < f2_plazas_.size()) ? f2_plazas_[i].description : "<BODY>Outbreak File #2 Area<END>";
+
+        std::memcpy(rec + 0x01Cu, title.data(), std::min<std::size_t>(title.size(), 23u));
+        std::memcpy(rec + 0x04Cu, desc.data(), std::min<std::size_t>(desc.size(), 255u));
+        rec[0x14Cu] = 0u;
+        std::memcpy(rec + 0x14Du, "OUTBREAK F2", 11u);
+        rec[0x16Bu] = 0x03u;  // Bit 0: editable room title, Bit 1: editable password
+
+        std::uint8_t def_diff = 1u;       // NORMAL
+        std::uint8_t def_ff = 0u;         // Off
+        std::uint8_t def_nightmare = 0u;  // Off
+        std::uint8_t def_infinity = 0u;   // Off
+        if (i == 2u) def_diff = 0u;       // BEGINNER -> EASY
+        else if (i == 3u) def_diff = 2u;  // VETERAN -> HARD
+        else if (i == 4u) { def_diff = 2u; def_nightmare = 1u; }  // NIGHTMARE
+        else if (i == 5u) { def_diff = 3u; def_ff = 0u; }         // DESPERATE -> VERY HARD
+        else if (i == 8u) { def_infinity = 1u; }                  // INFINITY
+
+        // Mode 0 (+0x16C, 60B): Titled Room creation (adjustable rules)
+        std::uint8_t* m0 = rec + 0x16Cu;
+        m0[0] = 0xFBu;  // visible=1, editable=1, max_idx=3 ('4'), min_idx=0 ('1'), default=3 ('4')
+        m0[1] = 0xE4u;  // visible=1, editable=1, count-1=4 (3/5/10/15/30m), default=4 ('30 min')
+        m0[2] = 4u;     // 4 built-in rules from 0x00625BD0 (Difficulty, Friendly Fire, Movie Skippable, Virus Level)
+        const std::uint8_t r_builtin[4][4] = {
+            {1u, def_diff, 1u, 1u},
+            {2u, def_ff, 1u, 1u},
+            {3u, 1u, 1u, 1u},
+            {4u, 0u, 1u, 1u},
+        };
+        std::memcpy(m0 + 3u, r_builtin, sizeof(r_builtin));
+        m0[43] = 2u;  // 2 server custom rules from +0x12FC (Nightmare, Infinity)
+        const std::uint8_t r_custom[2][4] = {
+            {0u, def_nightmare, 1u, 1u},
+            {1u, def_infinity, 1u, 1u},
+        };
+        std::memcpy(m0 + 44u, r_custom, sizeof(r_custom));
+
+        // Mode 1 (+0x1A8, 60B): Quick-Start Room creation (fixed defaults, 15 min wait)
+        std::uint8_t* m1 = rec + 0x1A8u;
+        m1[0] = 0xB3u;  // visible=1, editable=0, max_idx=3 ('4'), min_idx=0 ('1'), default=3 ('4')
+        m1[1] = 15u;    // Quick-start wait minutes (15m)
+        m1[2] = 4u;
+        const std::uint8_t q_builtin[4][4] = {
+            {1u, def_diff, 1u, 0u},
+            {2u, def_ff, 1u, 0u},
+            {3u, 1u, 1u, 0u},
+            {4u, 0u, 1u, 0u},
+        };
+        std::memcpy(m1 + 3u, q_builtin, sizeof(q_builtin));
+        m1[43] = 2u;
+        const std::uint8_t q_custom[2][4] = {
+            {0u, def_nightmare, 1u, 0u},
+            {1u, def_infinity, 1u, 0u},
+        };
+        std::memcpy(m1 + 44u, q_custom, sizeof(q_custom));
+    }
+    return buf;
+}
+
 GameRoom* WorldState::create_room(GameTitle game,
                                   std::uint32_t channel_oid,
                                   std::uint16_t preferred_slot_id,
@@ -599,31 +770,470 @@ std::uint32_t WorldState::count_players_in_plaza(GameTitle game, std::uint16_t p
     return static_cast<std::uint32_t>(uids.size());
 }
 
+namespace {
+
+std::string html_esc_db(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+        case '&': out.append("&amp;"); break;
+        case '<': out.append("&lt;"); break;
+        case '>': out.append("&gt;"); break;
+        case '"': out.append("&quot;"); break;
+        default: out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+std::string json_esc_db(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+        case '"': out.append("\\\""); break;
+        case '\\': out.append("\\\\"); break;
+        case '\n': out.append("\\n"); break;
+        case '\r': out.append("\\r"); break;
+        case '\t': out.append("\\t"); break;
+        default: out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+const char* short_char_label(std::uint8_t cid) noexcept {
+    switch (cid) {
+    case 0: return "Kevin";
+    case 1: return "Mark";
+    case 2: return "Jim";
+    case 3: return "George";
+    case 4: return "David";
+    case 5: return "Alyssa";
+    case 6: return "Yoko";
+    case 7: return "Cindy";
+    default: return "NPC";
+    }
+}
+
+const char* db_scenario_title(GameTitle game, std::uint8_t scen_id) noexcept {
+    if (game == GameTitle::File1) {
+        switch (scen_id) {
+        case 1: return "Outbreak";
+        case 2: return "Below Freezing Point";
+        case 3: return "The Hive";
+        case 4: return "Hellfire";
+        case 5: return "Decisions, Decisions";
+        default: return "Scenario";
+        }
+    }
+    switch (scen_id) {
+    case 1: return "Wild Things";
+    case 2: return "Underbelly";
+    case 3: return "Flashback";
+    case 4: return "Desperate Times";
+    case 5: return "End of the Road";
+    case 6: return "Elimination 1";
+    case 7: return "Elimination 2";
+    case 8: return "Elimination 3";
+    case 9: return "Showdown 1";
+    case 10: return "Showdown 2";
+    case 11: return "Showdown 3";
+    default: return "Scenario";
+    }
+}
+
+std::string format_clear_ticks_30fps(std::uint32_t ticks) {
+    const std::uint32_t total_sec = ticks / 30u;
+    const std::uint32_t hrs = total_sec / 3600u;
+    const std::uint32_t mins = (total_sec % 3600u) / 60u;
+    const std::uint32_t secs = total_sec % 60u;
+    char buf[32];
+    if (hrs > 0u) {
+        std::snprintf(buf, sizeof(buf), "%u:%02u:%02u", hrs, mins, secs);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%um %02us", mins, secs);
+    }
+    return std::string(buf);
+}
+
+std::optional<std::string> db_json_str(std::string_view obj, std::string_view key) {
+    const std::string needle = "\"" + std::string(key) + "\":\"";
+    std::size_t p = obj.find(needle);
+    if (p == std::string_view::npos) return std::nullopt;
+    p += needle.size();
+    std::string out;
+    while (p < obj.size()) {
+        const char c = obj[p++];
+        if (c == '"') return out;
+        if (c == '\\' && p < obj.size()) out.push_back(obj[p++]);
+        else out.push_back(c);
+    }
+    return std::nullopt;
+}
+
+std::uint32_t db_json_u32(std::string_view obj, std::string_view key, std::uint32_t def = 0u) {
+    const std::string needle = "\"" + std::string(key) + "\":";
+    std::size_t p = obj.find(needle);
+    if (p == std::string_view::npos) return def;
+    p += needle.size();
+    while (p < obj.size() && obj[p] == ' ') ++p;
+    if (p < obj.size() && obj.substr(p, 4) == "true") return 1u;
+    if (p < obj.size() && obj.substr(p, 5) == "false") return 0u;
+    std::uint32_t v = 0;
+    bool any = false;
+    while (p < obj.size() && obj[p] >= '0' && obj[p] <= '9') {
+        v = v * 10u + static_cast<std::uint32_t>(obj[p++] - '0');
+        any = true;
+    }
+    return any ? v : def;
+}
+
+}  // namespace
+
+void WorldState::set_rankings_persistence(std::string json_path, ServerOptions::MatchResultCallback cb) {
+    rankings_json_path_ = std::move(json_path);
+    match_result_cb_ = std::move(cb);
+    if (!rankings_json_path_.empty()) {
+        (void)load_rankings_json(rankings_json_path_);
+    }
+}
+
 void WorldState::record_match_result(MatchClearRecord rec) {
-    rec.recorded_ms = steady_millis();
+    if (rec.recorded_ms == 0u) rec.recorded_ms = steady_millis();
+    if (rec.login.empty() && !rec.gamesess.empty()) {
+        rec.login = strip_auth_realm(rec.gamesess);
+    } else if (!rec.login.empty()) {
+        rec.login = strip_auth_realm(rec.login);
+        if (rec.gamesess.empty()) rec.gamesess = rec.login;
+    }
+    if (rec.players.empty()) {
+        if (!rec.login.empty()) rec.players.push_back(rec.login);
+        for (const auto& tm : rec.teammates) {
+            if (!tm.name.empty()) rec.players.push_back(strip_auth_realm(tm.name));
+        }
+    }
+
+    const std::string player_disp = !rec.login.empty() ? rec.login : "Survivor";
+    const std::string lkey = normalize_key(player_disp);
+    if (!lkey.empty()) {
+        auto& pmap = (rec.game == GameTitle::File1) ? f1_points_board_ : f2_points_board_;
+        PointsRankEntry& pe = pmap[lkey];
+        pe.login_key = lkey;
+        pe.display_name = player_disp;
+        pe.total_points += rec.result_points;
+        ++pe.runs;
+        if (rec.cleared) ++pe.clears;
+        pe.last_character_id = rec.character_id;
+
+        if (rec.cleared && rec.clear_time_frames > 0u && rec.scenario_id > 0u) {
+            auto& cmap = (rec.game == GameTitle::File1) ? f1_clear_boards_ : f2_clear_boards_;
+            const std::uint16_t bkey =
+                static_cast<std::uint16_t>((static_cast<std::uint16_t>(rec.scenario_id) << 8) | rec.mode);
+            auto& board = cmap[bkey];
+            auto it = board.find(lkey);
+            if (it == board.end() || rec.clear_time_frames < it->second.clear_time_frames ||
+                (rec.clear_time_frames == it->second.clear_time_frames &&
+                 rec.result_points > it->second.result_points)) {
+                ClearTimeRankEntry ce;
+                ce.login_key = lkey;
+                ce.display_name = player_disp;
+                ce.scenario_id = rec.scenario_id;
+                ce.mode = rec.mode;
+                ce.character_id = rec.character_id;
+                ce.clear_time_frames = rec.clear_time_frames;
+                ce.result_points = rec.result_points;
+                ce.teammates = rec.teammates;
+                for (auto& tm : ce.teammates) tm.name = strip_auth_realm(tm.name);
+                board[lkey] = std::move(ce);
+            }
+        }
+    }
+
+    if (match_result_cb_) {
+        match_result_cb_(rec);
+    }
+
     auto& vec = (rec.game == GameTitle::File1) ? f1_results_ : f2_results_;
     vec.push_back(std::move(rec));
-    if (vec.size() > 50u) {
+    if (vec.size() > 200u) {
         vec.erase(vec.begin());
+    }
+    if (!rankings_json_path_.empty()) {
+        (void)save_rankings_json(rankings_json_path_);
     }
 }
 
 void WorldState::clear_match_results(std::optional<GameTitle> game) {
-    if (!game || *game == GameTitle::File1) f1_results_.clear();
-    if (!game || *game == GameTitle::File2) f2_results_.clear();
+    if (!game || *game == GameTitle::File1) {
+        f1_results_.clear();
+        f1_points_board_.clear();
+        f1_clear_boards_.clear();
+    }
+    if (!game || *game == GameTitle::File2) {
+        f2_results_.clear();
+        f2_points_board_.clear();
+        f2_clear_boards_.clear();
+    }
+    if (!rankings_json_path_.empty()) {
+        (void)save_rankings_json(rankings_json_path_);
+    }
+}
+
+bool WorldState::save_rankings_json(std::string_view path) const {
+    if (path.empty()) return false;
+    std::ofstream ofs{std::string(path), std::ios::binary | std::ios::trunc};
+    if (!ofs) return false;
+    ofs << "{\"records\":[";
+    bool first = true;
+    auto emit = [&](const std::vector<MatchClearRecord>& vec) {
+        for (const auto& r : vec) {
+            if (!first) ofs << ",";
+            first = false;
+            ofs << "{"
+                << "\"game\":" << static_cast<unsigned>(r.game == GameTitle::File2 ? 2u : 1u) << ","
+                << "\"cleared\":" << (r.cleared ? 1u : 0u) << ","
+                << "\"mode\":" << static_cast<unsigned>(r.mode) << ","
+                << "\"scenario_id\":" << static_cast<unsigned>(r.scenario_id) << ","
+                << "\"login\":\"" << json_esc_db(r.login) << "\","
+                << "\"gamesess\":\"" << json_esc_db(r.gamesess) << "\","
+                << "\"alive_status\":" << static_cast<unsigned>(r.alive_status) << ","
+                << "\"character_id\":" << static_cast<unsigned>(r.character_id) << ","
+                << "\"clear_time_frames\":" << r.clear_time_frames << ","
+                << "\"result_points\":" << r.result_points << ","
+                << "\"m0\":\"" << json_esc_db(r.teammates[0].name) << "\","
+                << "\"m0a\":" << static_cast<unsigned>(r.teammates[0].alive_status) << ","
+                << "\"m0c\":" << static_cast<unsigned>(r.teammates[0].character_id) << ","
+                << "\"m1\":\"" << json_esc_db(r.teammates[1].name) << "\","
+                << "\"m1a\":" << static_cast<unsigned>(r.teammates[1].alive_status) << ","
+                << "\"m1c\":" << static_cast<unsigned>(r.teammates[1].character_id) << ","
+                << "\"m2\":\"" << json_esc_db(r.teammates[2].name) << "\","
+                << "\"m2a\":" << static_cast<unsigned>(r.teammates[2].alive_status) << ","
+                << "\"m2c\":" << static_cast<unsigned>(r.teammates[2].character_id)
+                << "}";
+        }
+    };
+    emit(f1_results_);
+    emit(f2_results_);
+    ofs << "]}\n";
+    return ofs.good();
+}
+
+bool WorldState::load_rankings_json(std::string_view path) {
+    if (path.empty()) return false;
+    std::ifstream ifs{std::string(path), std::ios::binary};
+    if (!ifs) return false;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string data = ss.str();
+
+    const std::string saved_path = rankings_json_path_;
+    const auto saved_cb = match_result_cb_;
+    rankings_json_path_.clear();
+    match_result_cb_ = {};
+
+    f1_results_.clear();
+    f2_results_.clear();
+    f1_points_board_.clear();
+    f2_points_board_.clear();
+    f1_clear_boards_.clear();
+    f2_clear_boards_.clear();
+
+    std::size_t pos = data.find("\"records\"");
+    if (pos != std::string::npos) {
+        pos = data.find('[', pos);
+        while (pos != std::string::npos) {
+            const std::size_t ob = data.find('{', pos);
+            if (ob == std::string::npos) break;
+            const std::size_t cb_pos = data.find('}', ob);
+            if (cb_pos == std::string::npos) break;
+            const std::string_view obj(data.data() + ob, cb_pos - ob + 1u);
+            MatchClearRecord r;
+            r.game = (db_json_u32(obj, "game", 1u) == 2u) ? GameTitle::File2 : GameTitle::File1;
+            r.cleared = (db_json_u32(obj, "cleared", 1u) != 0u);
+            r.mode = static_cast<std::uint8_t>(db_json_u32(obj, "mode", 0u));
+            r.difficulty = r.mode;
+            r.scenario_id = static_cast<std::uint8_t>(db_json_u32(obj, "scenario_id", 1u));
+            r.login = db_json_str(obj, "login").value_or("");
+            r.gamesess = db_json_str(obj, "gamesess").value_or(r.login);
+            r.alive_status = static_cast<std::uint8_t>(db_json_u32(obj, "alive_status", 1u));
+            r.character_id = static_cast<std::uint8_t>(db_json_u32(obj, "character_id", 0u));
+            r.clear_time_frames = db_json_u32(obj, "clear_time_frames", 0u);
+            r.result_points = db_json_u32(obj, "result_points", 0u);
+            r.teammates[0] = {db_json_str(obj, "m0").value_or(""),
+                              static_cast<std::uint8_t>(db_json_u32(obj, "m0a", 0u)),
+                              static_cast<std::uint8_t>(db_json_u32(obj, "m0c", 0u))};
+            r.teammates[1] = {db_json_str(obj, "m1").value_or(""),
+                              static_cast<std::uint8_t>(db_json_u32(obj, "m1a", 0u)),
+                              static_cast<std::uint8_t>(db_json_u32(obj, "m1c", 0u))};
+            r.teammates[2] = {db_json_str(obj, "m2").value_or(""),
+                              static_cast<std::uint8_t>(db_json_u32(obj, "m2a", 0u)),
+                              static_cast<std::uint8_t>(db_json_u32(obj, "m2c", 0u))};
+            record_match_result(std::move(r));
+            pos = cb_pos + 1u;
+        }
+    }
+
+    rankings_json_path_ = saved_path;
+    match_result_cb_ = saved_cb;
+    return true;
 }
 
 const std::vector<MatchClearRecord>& WorldState::recent_results(GameTitle game) const noexcept {
     return game == GameTitle::File1 ? f1_results_ : f2_results_;
 }
 
-std::string WorldState::render_database_html(GameTitle game, std::string_view fallback_html) const {
-    // If caller supplied custom non-HTML tag markup or explicit custom HTML without our default marker, preserve it
-    // unless it contains our default header or is empty.
-    if (!fallback_html.empty() && fallback_html.find("UMBRELLANET") == std::string_view::npos) {
+std::vector<PointsRankEntry> WorldState::points_leaderboard(GameTitle game, std::size_t max_rows) const {
+    const auto& pmap = (game == GameTitle::File1) ? f1_points_board_ : f2_points_board_;
+    std::vector<PointsRankEntry> out;
+    out.reserve(pmap.size());
+    for (const auto& [_, e] : pmap) out.push_back(e);
+    std::sort(out.begin(), out.end(), [](const PointsRankEntry& a, const PointsRankEntry& b) {
+        if (a.total_points != b.total_points) return a.total_points > b.total_points;
+        if (a.clears != b.clears) return a.clears > b.clears;
+        return a.login_key < b.login_key;
+    });
+    if (out.size() > max_rows) out.resize(max_rows);
+    return out;
+}
+
+std::vector<ClearTimeRankEntry> WorldState::clear_time_leaderboard(
+    GameTitle game,
+    std::uint8_t scenario_id,
+    std::optional<std::uint8_t> mode,
+    std::size_t max_rows) const {
+    const auto& cmap = (game == GameTitle::File1) ? f1_clear_boards_ : f2_clear_boards_;
+    std::map<std::string, ClearTimeRankEntry> merged;
+    for (const auto& [bkey, board] : cmap) {
+        const auto sc = static_cast<std::uint8_t>(bkey >> 8);
+        const auto md = static_cast<std::uint8_t>(bkey & 0xFFu);
+        if (sc != scenario_id) continue;
+        if (mode && md != *mode) continue;
+        for (const auto& [lkey, ce] : board) {
+            auto it = merged.find(lkey);
+            if (it == merged.end() || ce.clear_time_frames < it->second.clear_time_frames ||
+                (ce.clear_time_frames == it->second.clear_time_frames && ce.result_points > it->second.result_points)) {
+                merged[lkey] = ce;
+            }
+        }
+    }
+    std::vector<ClearTimeRankEntry> out;
+    out.reserve(merged.size());
+    for (auto& [_, e] : merged) out.push_back(std::move(e));
+    std::sort(out.begin(), out.end(), [](const ClearTimeRankEntry& a, const ClearTimeRankEntry& b) {
+        if (a.clear_time_frames != b.clear_time_frames) return a.clear_time_frames < b.clear_time_frames;
+        if (a.result_points != b.result_points) return a.result_points > b.result_points;
+        return a.login_key < b.login_key;
+    });
+    if (out.size() > max_rows) out.resize(max_rows);
+    return out;
+}
+
+std::string WorldState::render_database_page(GameTitle game,
+                                             std::string_view sub_page,
+                                             std::string_view link_prefix,
+                                             std::string_view back_href,
+                                             std::string_view fallback_html) const {
+    std::string page_upper(sub_page);
+    for (char& c : page_upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+
+    if ((page_upper.empty() || page_upper == "DATABASE.HTM") &&
+        !fallback_html.empty() && fallback_html.find("UMBRELLANET") == std::string_view::npos) {
         return std::string(fallback_html);
     }
 
+    const bool is_lbs = back_href.starts_with("mmbb://");
+    const std::string index_href = std::string(link_prefix) + "DATABASE.HTM";
+    const std::uint8_t max_scen = (game == GameTitle::File1) ? 5u : 11u;
+
+    std::ostringstream oss;
+    oss << "<HTML><HEAD><TITLE>UmbrellaNet Database</TITLE></HEAD>"
+        << "<!--<GAME-STYLE>\"BACK=ON:" << back_href << "\"</GAME-STYLE>-->"
+        << "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66CCFF\" VLINK=\"#66CCFF\"><CENTER>";
+
+    // Sub-page 1: Total Result Points Leaderboard (RANK_PTS.HTM)
+    if (page_upper == "RANK_PTS.HTM" || page_upper == "PTS") {
+        oss << "<H3>" << (game == GameTitle::File1 ? "OUTBREAK TOTAL POINTS RANKING" : "FILE #2 TOTAL POINTS RANKING")
+            << "</H3>";
+        const auto pts = points_leaderboard(game, 25u);
+        if (pts.empty()) {
+            oss << "<P>No survivor result points recorded yet.</P>";
+        } else {
+            oss << "<TABLE BORDER=\"1\" CELLPADDING=\"3\">"
+                << "<TR><TD>#</TD><TD>Survivor</TD><TD>Char</TD><TD>Clears</TD><TD>Total Points</TD></TR>";
+            for (std::size_t i = 0; i < pts.size(); ++i) {
+                const auto& e = pts[i];
+                oss << "<TR><TD>" << (i + 1u) << "</TD><TD>" << html_esc_db(e.display_name) << "</TD><TD>"
+                    << short_char_label(e.last_character_id) << "</TD><TD>" << e.clears << "/" << e.runs
+                    << "</TD><TD>" << e.total_points << " P</TD></TR>";
+            }
+            oss << "</TABLE>";
+        }
+        oss << "<P><A HREF=\"" << index_href << "\">Back to Database Index</A> | "
+            << "<A HREF=\"" << back_href << "\">" << (is_lbs ? "Return to Lobby" : "Return to Portal") << "</A></P>";
+        if (!is_lbs) oss << "<P><A HREF=\"AMUSA_MENU_BACK\">Return to Game Menu</A></P>";
+        oss << "</CENTER></BODY></HTML>";
+        return oss.str();
+    }
+
+    // Sub-page 2: Per-Scenario Fastest Clear Time Board (RANK_CLR_<n>.HTM)
+    if (page_upper.starts_with("RANK_CLR_")) {
+        std::string num_s(page_upper.substr(9u));
+        const std::size_t dot = num_s.find('.');
+        if (dot != std::string::npos) num_s.resize(dot);
+        std::optional<std::uint8_t> mode_filter;
+        const std::size_t us = num_s.find('_');
+        if (us != std::string::npos) {
+            mode_filter = static_cast<std::uint8_t>(std::strtoul(num_s.c_str() + us + 1u, nullptr, 10));
+            num_s.resize(us);
+        }
+        const auto scen_id = static_cast<std::uint8_t>(
+            std::clamp<unsigned long>(std::strtoul(num_s.c_str(), nullptr, 10), 1ul, max_scen));
+
+        oss << "<H3>" << db_scenario_title(game, scen_id) << " - FASTEST CLEARS</H3>";
+        if (game == GameTitle::File1) {
+            oss << "<P><A HREF=\"" << link_prefix << "RANK_CLR_" << static_cast<unsigned>(scen_id)
+                << ".HTM\">All Modes</A> | "
+                << "<A HREF=\"" << link_prefix << "RANK_CLR_" << static_cast<unsigned>(scen_id)
+                << "_0.HTM\">Scenario Mode</A> | "
+                << "<A HREF=\"" << link_prefix << "RANK_CLR_" << static_cast<unsigned>(scen_id)
+                << "_1.HTM\">Free Mode</A></P>";
+        }
+        const auto rows = clear_time_leaderboard(game, scen_id, mode_filter, 20u);
+        if (rows.empty()) {
+            oss << "<P>No clears recorded for this scenario yet.</P>";
+        } else {
+            oss << "<TABLE BORDER=\"1\" CELLPADDING=\"3\">"
+                << "<TR><TD>#</TD><TD>Player</TD><TD>Char</TD><TD>Clear Time</TD><TD>Points</TD><TD>Teammates</TD></TR>";
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const auto& e = rows[i];
+                std::string mates;
+                for (const auto& tm : e.teammates) {
+                    if (tm.name.empty()) continue;
+                    if (!mates.empty()) mates.append(", ");
+                    mates.append(html_esc_db(tm.name));
+                    mates.push_back('(');
+                    mates.append(short_char_label(tm.character_id));
+                    if (tm.alive_status == 0u) mates.append("/RIP");
+                    mates.push_back(')');
+                }
+                if (mates.empty()) mates = "Solo";
+                oss << "<TR><TD>" << (i + 1u) << "</TD><TD>" << html_esc_db(e.display_name) << "</TD><TD>"
+                    << short_char_label(e.character_id) << "</TD><TD>"
+                    << format_clear_ticks_30fps(e.clear_time_frames) << "</TD><TD>"
+                    << e.result_points << " P</TD><TD>" << mates << "</TD></TR>";
+            }
+            oss << "</TABLE>";
+        }
+        oss << "<P><A HREF=\"" << index_href << "\">Back to Database Index</A> | "
+            << "<A HREF=\"" << back_href << "\">" << (is_lbs ? "Return to Lobby" : "Return to Portal") << "</A></P>";
+        if (!is_lbs) oss << "<P><A HREF=\"AMUSA_MENU_BACK\">Return to Game Menu</A></P>";
+        oss << "</CENTER></BODY></HTML>";
+        return oss.str();
+    }
+
+    // Main DATABASE.HTM Index Page
     std::size_t open_rooms = 0;
     std::size_t active_matches = 0;
     std::size_t room_players = 0;
@@ -634,36 +1244,48 @@ std::string WorldState::render_database_html(GameTitle game, std::string_view fa
         else ++open_rooms;
     }
 
-    std::ostringstream oss;
-    oss << "<HTML><HEAD><TITLE>UmbrellaNet Database</TITLE></HEAD>"
-        << "<!--<GAME-STYLE>\"BACK=ON:mmbb://BACK_TO_MENU\"</GAME-STYLE>-->"
-        << "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66CCFF\"><CENTER>"
-        << "<H3>" << (game == GameTitle::File1 ? "OUTBREAK SURVIVOR DATABASE" : "OUTBREAK FILE #2 DATABASE") << "</H3>"
-        << "<TABLE BORDER=\"1\" CELLPADDING=\"4\">"
-        << "<TR><TD>Registered Accounts</TD><TD>" << accounts_.size() << "</TD></TR>"
-        << "<TR><TD>Waiting Rooms</TD><TD>" << open_rooms << "</TD></TR>"
-        << "<TR><TD>Active Matches</TD><TD>" << active_matches << "</TD></TR>"
-        << "<TR><TD>Players in Rooms</TD><TD>" << room_players << "</TD></TR>"
-        << "</TABLE>";
+    oss << "<H3>" << (game == GameTitle::File1 ? "OUTBREAK SURVIVOR DATABASE" : "OUTBREAK FILE #2 DATABASE") << "</H3>"
+        << "<TABLE BORDER=\"1\" CELLPADDING=\"3\">"
+        << "<TR><TD>Accounts</TD><TD>" << accounts_.size() << "</TD>"
+        << "<TD>Rooms</TD><TD>" << open_rooms << "</TD>"
+        << "<TD>In-Game</TD><TD>" << active_matches << " (" << room_players << "P)</TD></TR>"
+        << "</TABLE>"
+        << "<P><B><A HREF=\"" << link_prefix << "RANK_PTS.HTM\">[ Total Result Points Leaderboard ]</A></B></P>"
+        << "<H4>SCENARIO CLEAR TIME RANKINGS</H4><P>";
+    for (std::uint8_t s = 1u; s <= max_scen; ++s) {
+        if (s > 1u) oss << " | ";
+        oss << "<A HREF=\"" << link_prefix << "RANK_CLR_" << static_cast<unsigned>(s) << ".HTM\">"
+            << db_scenario_title(game, s) << "</A>";
+    }
+    oss << "</P>";
 
     const auto& results = recent_results(game);
     if (!results.empty()) {
         oss << "<H4>RECENT SCENARIO CLEARS &amp; RANKING</H4>"
             << "<TABLE BORDER=\"1\" CELLPADDING=\"3\">"
-            << "<TR><TD>Scenario</TD><TD>Clear Time</TD><TD>Points</TD></TR>";
-        const std::size_t count = std::min<std::size_t>(results.size(), 8u);
+            << "<TR><TD>Player</TD><TD>Scenario</TD><TD>Clear Time</TD><TD>Points</TD></TR>";
+        const std::size_t count = std::min<std::size_t>(results.size(), 6u);
         for (std::size_t i = 0; i < count; ++i) {
             const auto& r = results[results.size() - 1u - i];
-            const std::uint32_t total_sec = r.clear_time_frames / 60u;
-            oss << "<TR><TD>#" << static_cast<unsigned>(r.scenario_id) << "</TD><TD>"
-                << (total_sec / 60u) << "m " << (total_sec % 60u) << "s</TD><TD>"
+            oss << "<TR><TD>" << html_esc_db(!r.login.empty() ? r.login : r.gamesess) << "</TD><TD>"
+                << db_scenario_title(game, r.scenario_id) << "</TD><TD>"
+                << format_clear_ticks_30fps(r.clear_time_frames) << "</TD><TD>"
                 << r.result_points << " P</TD></TR>";
         }
         oss << "</TABLE>";
     }
-    oss << "<P><A HREF=\"mmbb://BACK_TO_MENU\">Return to Lobby</A></P>"
-        << "</CENTER></BODY></HTML>";
+    oss << "<P><A HREF=\"" << back_href << "\">" << (is_lbs ? "Return to Lobby" : "Return to Portal") << "</A></P>";
+    if (!is_lbs) oss << "<P><A HREF=\"AMUSA_MENU_BACK\">Return to Game Menu</A></P>";
+    oss << "</CENTER></BODY></HTML>";
     return oss.str();
+}
+
+std::string WorldState::render_database_html(GameTitle game, std::string_view fallback_html) const {
+    return render_database_page(game,
+                                "DATABASE.HTM",
+                                game == GameTitle::File1 ? "lbs://lbs/01/" : "lbs://lbs/04/",
+                                "mmbb://BACK_TO_MENU",
+                                fallback_html);
 }
 
 bool WorldState::seed_room_item_slot(std::uint32_t room_oid,

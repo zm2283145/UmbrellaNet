@@ -110,45 +110,56 @@ Offset  Size  Type     Field          Description
 1. **Client `cmd 0x2C` (`92`B, `flags=0x3000`)**: `auth_user[32]` (`"%s@cei-auth"` / `"%s@cee-auth"`), `u32_be app_id`, `u32_be sku_flags`, `handle[16]` (`'-'` padded), `zeros[36]`.
 2. **Server `cmd 0x2D` (`320`B, `flags=0x3000`)**: Blowfish-ECB encrypted (`BF_encrypt` over big-endian `u32` pairs) using key `password` (when skipping `cmd 0x40`) or `"SNAP-SWAN"` (after `0x40`/`0x41` SHA-1 challenge):
    `username[40]`, `u32_be lobby_ipv4`, `u32_be lobby_port (9090)`, `u32_be auth_port (9090)`, `u32_be ticket_len`, `u32_be user_id`, `ticket[260]`. (Auth failure sends `cmd 0x2E` `[u16_be 9090][u16_be 0][u32_be err_code]`.)
-3. **Client `cmd 0x01` (`550`B = `0x226`, `flags=0x3000`)**: Built by `kkLogin` (`0x001E0DF0..0x001E0F70`), `kkRecvAuthTicket` (`0x001DEF94..0x001DF014`), and `kkSendAuthTicket` (`0x001DC400..0x001DC5F4`):
+3. **Client `cmd 0x01` (`550`B = `0x226` lobby login, or `310`B = `0x136` File 2 credential check, `flags=0x3000`)**: Built by `kkLogin` (`0x001E0DF0..0x001E0F70`), `kkRecvAuthTicket` (`0x001DEF94..0x001DF014`), and `kkSendAuthTicket` (`0x001DC400..0x001DC5F4`):
    - `+0x00..+0x03`: `u32` host
-   - `+0x04..+0x07`: `u32_be init_profile_len` (`240` = `0xF0`)
+   - `+0x04..+0x07`: `u32_be init_profile_len` (`240` = `0xF0` on lobby login; `0` on File 2 credential check)
    - `+0x08..+0x0B`: `u32_be vendor_id` (`100`)
    - `+0x0C..+0x0D`: `u16_be local_port` (`2000`)
    - `+0x0E..+0x0F`: `u16_be subvendor`
    - `+0x10..+0x1F`: `char handle_16[16]` (`'-'` padded)
-   - `+0x20..+0x23`: `u32_be sku_word` (e.g. `0x0000CAE0`)
+   - `+0x20..+0x23`: `u32_be sku_word` (e.g. `0x0000CAE0` / `0x0000CA19`)
    - `+0x24..+0x27`: `u32_be ticket_len`
    - `+0x28..+0x127`: `u8 ticket[256]`
-   - `+0x128..+0x217`: `u8 init_profile[240]` (`296..535`)
-   - `+0x218..+0x225`: `14`B TLV table (`[u16_be count = 2]`, `"RM"`, `"CL"`).
+   - `+0x128..+0x217`: `u8 init_profile[240]` (present when `init_profile_len == 240`)
+   - `+0x128+len..`: `14`B TLV table (`[u16_be count = 2]`, `"RM"`, `"CL"`).
    Server resets client's reliable TX/RX sequences to `0`.
 4. **Server `cmd 0x29` (`12`B, `flags=0xB000`, `seq=0`)**: `[u32_be 9090][u32_be 1][u32_be session_id]`.
+
+### 896-Byte (`0x380`) UDP Datagram Cap & In-Scenario Callback Guard
+- **`896`B Datagram Cap**: `kkClient` clamps `FIONREAD` / `recvfrom` to `896` (`0x380`) bytes (`SLUS_207.65` `0x001DCC4C`, `SLUS_209.84` `0x00162AF4..0x00162B10`), leaving `876` bytes max payload (`896 - 16B hdr - 4B trailer`). Only the oldest unacknowledged reliable packet (`tx_window.front()`) is retransmitted per session.
+- **In-Scenario Overlay Overlap (`GAME.BIN` vs `NETWK.BIN`)**: Between `cmd 0x0D` `[1]` and `0xF7E00001` (`0xF7C00001` beta), `GAME.BIN` overwrites `NETWK.BIN` while `kkClient` callbacks `2..13` and ping-echo slot `40` remain registered. While `in_game` is active, lobby pushes (`0x04`–`0x08`, `0x0C`, `0x10`, chat `0x0F & 0x0400`, and `0x14` echo) are suppressed, and room peer departures are queued in `pending_leaves` and delivered as `cmd 0x07` after `0xF7E00001`.
 
 ### Command Reply Routing (`cmd 0x28` vs Direct Opcodes)
 `kkClient` separates command replies into two dispatch tables:
 - **Via `cmd 0x28` (`AsyncReply`: `[u32_be subcmd][...]` / `cmd 0x27` `AsyncError`: `[u32_be subcmd][u32_be err]`)**:
   - `0x02` Logout (`[1, 0]`),
-  - `0x04` Create Room (`44`B req -> `12`B reply `[0x04, new_room_oid, max_members]`),
-  - `0x05` Destroy Room (`[0x05, room_oid]` + pushes `cmd 0x05` `[u32_be room_oid]` to remaining room peers),
+  - `0x04` Create Room (`44`B req -> `12`B reply `[0x04, new_room_oid, max_members]` + `36`B `0xB000` lobby broadcast),
+  - `0x05` Destroy Room (`[0x05, room_oid]` + pushes `cmd 0x05` `[u32_be room_oid]` to room & lobby peers),
   - `0x06` Join Channel (`flags=0xB000` -> `20`B `[0x06, chan_oid, cur, max, flags]`) vs Join Room (`flags=0xA000` -> `20`B `[0x06, room_oid, cur, max, room_stat]`),
   - `0x07` Leave Channel (`0xB000`) / Room (`0xA000`) (`8`B `[0x07, oid]`),
   - `0x08` Set Room Attr (`8`B retail req `[u32_be fourcc][u32_be val_be]` at `0x001E285C..0x001E2AA8` -> `16`B reply `[0x08, room_oid, fourcc, val_be]`),
   - `0x0C` Save Profile (`240`B req -> `8`B `[0x0C, 0]`),
-  - `0x0D` Start/End Game Session (`4`B `[param]`: `1` = launch match; `0xF7E00001` / `0` = post-game lobby return -> `8`B `[0x0D, 0]`).
-- **Sent Directly with `hdr.cmd == req.cmd` (`corr_id = 1` on non-final pages, `corr_id = 0` on final page)**:
+  - `0x0D` Start/End Game Session (`4`B `[param]`: `1` = launch match; `0xF7E00001` / `0xF7C00001` = return to `NETWK.BIN` lobby -> `8`B `[0x0D, 0]`; File 1 Scenario Mode leaves the room on `0xF7E00001`, whereas File 2 and File 1 Free Mode retain the waiting room).
+- **Sent Directly with `hdr.cmd == req.cmd` (`corr_id = 1` on non-final pages, `corr_id = 0` on final page, `0x2000` clear)**:
   - `0x09` Get Attr (`12`B `[oid, fourcc, val_be]`, preserving `0xA000` Room vs `0xB000` Channel/OID scope; supports `"USER"` & `"MAXI"` on both `GameRoom` OIDs and `AreaChannel` OIDs including `"obmft"` Server Select),
-  - `0x0A` Member List (`12 + count * 264`B: `[oid, total, count]` + `{handle[16], user_id, 0xF0, profile[240]}`, paginated `<= 3` entries/packet),
-  - `0x0B` List Rooms (`12 + count * 36`B: `[chan_oid, total, count]` + `{name[16], cur, flags, stat, max, room_oid}`, up to `30` rooms/area paginated `<= 25` entries/packet),
-  - `0x14` RTT Ping Echo (`flags=0x2000`, echoes `corr_id` and `64`B payload),
-  - `0x25` Find User (`32`B: `{handle[16], status, user_id, chan_oid, room_oid}`),
+  - `0x0A` Member List (`12 + count * 264`B: `[oid, total, count]` + `{handle[16], user_id, 0xF0, profile[240]}`, paginated `<= 3` entries/packet; `oid == 0` on room channel resolves to `current_room_oid`),
+  - `0x0B` List Rooms (`12 + count * 36`B: `[chan_oid, total, count]` + `{name[16], cur, flags, stat, max, room_oid}`, paginated `<= 24` entries/packet = `876`B payload),
+  - `0x14` RTT Ping Echo (`flags=0x2000`, echoes `corr_id` and payload while `!in_game`),
+  - `0x25` Search Users (`12 + count * 272`B at `0x001DE60C`: `[0, total, count]` + `{handle[16], online, area_oid, room_oid, 0xF0, profile[240]}`, paginated `<= 3` entries/packet),
   - `0x43` Load Profile (`252`B: `[user_id, 0, 0xF0, profile[240]]`),
-  - `0x48` / `0x49` Search Channels / Rooms (`12 + count * 36`B; matches `"obmft"`, `"obms01".."obms05"`, `"obmf01".."obmf20"` in F1 and `Plaza.snap_prefix + "01".."10"` in F2).
+  - `0x48` Search Channels (`12 + count * 36`B, paginated `<= 24` entries/packet),
+  - `0x49` Search Rooms (`12 + count * 40`B at `0x001DE25C` / `0x005A17D0`, unpaged `<= 21` entries: `{name[16], 0, cur, flags, room_stat, max, room_oid}`, supporting type-1 8-byte `"STAT"` `(mask, expected)` bitmask filters).
+
+### `app01` `NETBIO`, `0x6301` Rankings, & File 2 / PAL Extensions
+- **File 1 `NETBIO` (`0x6201` / `0x6202`)**: Serves File 0 (`48 * 72`B scenario table + `<BODY>...<END>` descriptions) and File 1 (`64`B adjustable room-rule table) in `<= 754`B (`0x02F2`) `MINAMIOH` chunks.
+- **File 2 `NETBIO` (`0x6203` / `0x6204`)**: Serves the `6,012`-byte (`0x177C`) 10-Area + Titled/Quick-Start room-rule configuration blob (`10 * 484`B + `20`B + `4 * 288`B custom rules).
+- **File 2 `0x6110` & `0x6503` / PAL `0x6220`**: `0x6110` overrides `regweb` with `http://regweb.reo.capcom.sf.yav4.com/reweb/signup`; `0x6503` advertises `public_ip` as the World host (`+0x20`); PAL `0x6220` returns `[0x01, 0, 0, 0, 0]` to keep `@cee-auth` alongside `06/00..05/TOP_INFOR.HTM` and `lbs://lbs/06/00..05/*`.
+- **Post-Game Report (`0x6301`) & Multi-Page `DATABASE` (`0x6101`/`0x6102` up to `0x8000`B)**: Decodes `cleared`, `mode`, `scenario`, `login`, `alive_status`, `character`, `clear_ticks` (30 fps), `result_points`, 3 teammates (`name`, `alive`, `character`), and 8 network diagnostic words into Total Result Points (`RANK_PTS.HTM`) and per-scenario Fastest Clear Time (`RANK_CLR_<n>.HTM`) boards served over both `lbs://` and `/reweb/index.jsp` Notice Board.
 
 ### Room Pushes, Waiting Room Unicast (`cmd 0x10`) & `mcsls` (`cmd 0x0F`)
 - **Peer Join / Leave / Attr Push**: `cmd 0x06` (`264`B, `hdr.session_id = peer_id`), `cmd 0x07` (`[u32_be left_user_id]`), `cmd 0x08` (`[room_oid, fourcc, val_be]`).
 - **`"STAT"` Bitpack**: `((scenario & 0xFF) | ((max_code & 3) << 8) | ((diff & 3) << 10) | ((ff & 3) << 12) | ((comm & 1) << 14) | (has_pw ? 0x8000 : 0)) << 1`; bit `0x40000000` marks the room in-game.
-- **`cmd 0x10` Waiting-Room Unicast**: Client sends `[u32_be target_user_id][waiting_room_msg...]`. Server relays to `target_user_id` with `flags = 0xA000`, **`hdr.session_id = sender_user_id`**, preserving the 4-byte `+0x00` prefix and body (`subop 0x00..0x10` handles slot assignment, character sync, countdown, and launch).
+- **`cmd 0x10` Waiting-Room Unicast**: Client sends `[u32_be target_user_id][u32_be target_sid][waiting_room_msg...]`. Server zeroes `+4..+7` and relays reliably (`0x8000 | (flags & 0x1400)`) to `target_user_id` with **`hdr.session_id = sender_user_id`** when `!dst.in_game`.
 - **`cmd 0x0F` Broadcast**:
   - `flags = 0xB400` (channel chat) / `0xA400` (room chat): `84`B chat frame forwarded to channel/room peers.
   - `flags = 0xA000` (reliable `mcsls`) / `0x2000` (unreliable `mcsls`): raw `[u16_le ((slot << 12) | len)][AQ_bytes]` forwarded to all other room peers (and bridged across to JP TCP peers when cross-region rooms are active).

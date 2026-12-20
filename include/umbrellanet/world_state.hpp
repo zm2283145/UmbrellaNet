@@ -132,15 +132,24 @@ struct WebSessionTicket {
     std::uint64_t created_ms = 0;
 };
 
-struct MatchClearRecord {
-    GameTitle game = GameTitle::File1;
-    std::string gamesess;
-    std::uint8_t scenario_id = 0;
-    std::uint8_t difficulty = 0;
-    std::uint32_t clear_time_frames = 0;
+struct PointsRankEntry {
+    std::string login_key;
+    std::string display_name;
+    std::uint64_t total_points = 0;
+    std::uint32_t clears = 0;
+    std::uint32_t runs = 0;
+    std::uint8_t last_character_id = 0;
+};
+
+struct ClearTimeRankEntry {
+    std::string login_key;
+    std::string display_name;
+    std::uint8_t scenario_id = 1;
+    std::uint8_t mode = 0;
+    std::uint8_t character_id = 0;
+    std::uint32_t clear_time_frames = 0;  // 30 fps ticks
     std::uint32_t result_points = 0;
-    std::vector<std::string> players;
-    std::uint64_t recorded_ms = 0;
+    std::array<TeammateClearInfo, 3> teammates{};
 };
 
 // Outbound mcsls delivery callbacks registered by SnapService and JpRelayService.
@@ -204,6 +213,13 @@ public:
     // 605-byte (0x25D) JP File 2 PlazaTable binary generator matching plaza_table_f2.c.
     std::vector<std::uint8_t> build_jp_f2_plaza_table_bytes() const;
 
+    // Clean-room US/PAL app01 NETBIO binary configuration generators:
+    //  - File 1 (0x6201/0x6202): File 0 (48-slot scenario table + 5 US scenarios & descriptions) & File 1 (room rules)
+    //  - File 2 (0x6203/0x6204): 6,012-byte Area + titled/quick-start room-rule configuration blob
+    static std::vector<std::uint8_t> build_f1_netbio_file0();
+    static std::vector<std::uint8_t> build_f1_netbio_file1();
+    std::vector<std::uint8_t> build_f2_netbio_blob() const;
+
     // Rooms & Match lifecycle
     GameRoom* create_room(GameTitle game,
                           std::uint32_t channel_oid,
@@ -237,9 +253,23 @@ public:
     static void apply_snap_stat_to_room(GameRoom& room, std::uint32_t stat_val);
 
     std::uint32_t count_players_in_plaza(GameTitle game, std::uint16_t plaza_id) const;
+    void set_rankings_persistence(std::string json_path, ServerOptions::MatchResultCallback cb = {});
+    bool load_rankings_json(std::string_view path);
+    bool save_rankings_json(std::string_view path) const;
     void record_match_result(MatchClearRecord rec);
     void clear_match_results(std::optional<GameTitle> game = std::nullopt);
     const std::vector<MatchClearRecord>& recent_results(GameTitle game) const noexcept;
+    std::vector<PointsRankEntry> points_leaderboard(GameTitle game, std::size_t max_rows = 50) const;
+    std::vector<ClearTimeRankEntry> clear_time_leaderboard(
+        GameTitle game,
+        std::uint8_t scenario_id,
+        std::optional<std::uint8_t> mode = std::nullopt,
+        std::size_t max_rows = 50) const;
+    std::string render_database_page(GameTitle game,
+                                     std::string_view sub_page,
+                                     std::string_view link_prefix,
+                                     std::string_view back_href,
+                                     std::string_view fallback_html = {}) const;
     std::string render_database_html(GameTitle game, std::string_view fallback_html) const;
 
     // Optional item-slot table seeding & Outbreak 1/2 item/character/room metadata helpers.
@@ -297,6 +327,13 @@ private:
     std::map<std::uint32_t, GameRoom> rooms_;
     std::vector<MatchClearRecord> f1_results_;
     std::vector<MatchClearRecord> f2_results_;
+    std::map<std::string, PointsRankEntry> f1_points_board_;
+    std::map<std::string, PointsRankEntry> f2_points_board_;
+    // Keyed by (scenario_id << 8) | mode -> map<login_key, ClearTimeRankEntry>
+    std::map<std::uint16_t, std::map<std::string, ClearTimeRankEntry>> f1_clear_boards_;
+    std::map<std::uint16_t, std::map<std::string, ClearTimeRankEntry>> f2_clear_boards_;
+    std::string rankings_json_path_;
+    ServerOptions::MatchResultCallback match_result_cb_;
 
     McslsSinkCallbacks sinks_;
 };

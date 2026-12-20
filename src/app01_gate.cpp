@@ -143,15 +143,45 @@ void App01Gate::send_packet(ClientSession& sess,
     tcp_.send(sess.conn_id, frame);
 }
 
-std::string App01Gate::notice_body_for_path(std::string_view path) const {
-    if (path.find("DATABASE") != std::string_view::npos) {
-        const bool is_f2 = path.starts_with("04/") || path.starts_with("06/");
-        return world_.render_database_html(is_f2 ? GameTitle::File2 : GameTitle::File1,
-                                           is_f2 ? opts_.f2_database : opts_.f1_database);
+std::string App01Gate::notice_body_for_path(std::string_view raw_path) const {
+    std::string_view p = raw_path;
+    if (p.starts_with("lbs://lbs/")) p.remove_prefix(10u);
+    else if (p.starts_with("lbs://")) p.remove_prefix(6u);
+    while (!p.empty() && p.front() == '/') p.remove_prefix(1u);
+
+    // Language-indexed PAL (06/00..05/TOP_INFOR.HTM) and US (01/TOP_INFOR.HTM, 04/TOP_INFOR.HTM) notices
+    if (p.find("TOP_INFOR") != std::string_view::npos) {
+        if (p.starts_with("04/") || p.starts_with("06/")) return opts_.f2_top_infor;
+        return opts_.f1_top_infor;
     }
-    if (path.find("TOP_INFOR") == std::string_view::npos) return {};
-    if (path.starts_with("04/") || path.starts_with("06/")) return opts_.f2_top_infor;
-    return opts_.f1_top_infor;
+
+    // Multi-page lbs://lbs/01/*, lbs://lbs/04/*, and PAL lbs://lbs/06[/00..05]/* DATABASE & RANK_* pages
+    if (p.starts_with("01/") || p.starts_with("04/") || p.starts_with("06/")) {
+        const bool is_f2 = !p.starts_with("01/");
+        std::string link_prefix = is_f2 ? "lbs://lbs/04/" : "lbs://lbs/01/";
+        std::string_view sub = p.substr(3u);
+        if (p.starts_with("06/")) {
+            // PAL SLES-53319 formats "lbs://lbs/06/%02d/DATABASE.HTM" (00=EN, 01=FR, 02=DE, 03=IT, 04=ES)
+            const std::size_t slash = sub.find('/');
+            if (slash != std::string_view::npos && slash <= 3u) {
+                link_prefix = "lbs://lbs/06/" + std::string(sub.substr(0u, slash + 1u));
+                sub.remove_prefix(slash + 1u);
+            } else {
+                link_prefix = "lbs://lbs/06/";
+            }
+        }
+        if (sub.find("DATABASE") != std::string_view::npos || sub.find("RANK_") != std::string_view::npos) {
+            std::string out = world_.render_database_page(
+                is_f2 ? GameTitle::File2 : GameTitle::File1,
+                sub,
+                link_prefix,
+                "mmbb://BACK_TO_MENU",
+                is_f2 ? opts_.f2_database : opts_.f1_database);
+            if (out.size() > 0x8000u) out.resize(0x8000u);  // Respect 32 KiB lbs:// buffer cap (0x001F5BD4 / 0x005F48B8)
+            return out;
+        }
+    }
+    return {};
 }
 
 void App01Gate::handle_packet(ClientSession& sess,
@@ -209,13 +239,15 @@ void App01Gate::handle_packet(ClientSession& sess,
         return;
     }
 
-    // 4. (0x61, 0x10) Endpoint Override Query (File 2 queries via pkt_type=0x01)
+    // 4. (0x61, 0x10) Endpoint Override Query (File 2 SLUS-20984 / SLES-53319 queries via pkt_type=0x01)
+    // Verified at SLUS_209.84 0x001FB68C..0x001FB774: non-empty string #1 overwrites the ROM's leftover
+    // "stage6.sega.com/mhweb/index.jsp?DNAS=" default with our UmbrellaNet regweb signup URL!
     if (major == 0x61u && minor == 0x10u && pkt_type == 0x01u) {
         std::vector<std::uint8_t> out;
         const std::uint16_t port_override = (opts_.snap_udp_port != 9090u) ? opts_.snap_udp_port : 0u;
         append_u16_be(out, port_override);
-        append_minamioh_str(out, "", sess.salt, seq);  // empty keeps ROM regweb URL
-        append_minamioh_str(out, "", sess.salt, seq);  // empty keeps ROM snap01 hostname
+        append_minamioh_str(out, "http://regweb.reo.capcom.sf.yav4.com/reweb/signup", sess.salt, seq);
+        append_minamioh_str(out, "", sess.salt, seq);  // empty uses 0x6503 World host / ROM snap01 hostname
         send_packet(sess, 0x02u, 0x61u, 0x10u, seq, 0, out);
         return;
     }
@@ -280,11 +312,77 @@ void App01Gate::handle_packet(ClientSession& sess,
         return;
     }
 
-    // 7. (0x62, 0x01..0x13) Runtime Tuning & Timeouts
+    // 7. (0x62, 0x01..0x20) NETBIO Data Blobs, PAL Auth Config & Runtime Timeouts
     if (major == 0x62u && pkt_type == 0x01u) {
         if (minor == 0x01u) {
-            const std::uint8_t none[1] = {0x00u};
-            send_packet(sess, 0x02u, 0x62u, 0x01u, seq, 0, none);
+            // File 1 (SLUS-20765 0x001F50B0..0x001F5220) NETBIO Header:
+            //   [u8 has_files=1][minamioh_str path][u16_be count=2][u32_be size0][u32_be size1]
+            std::size_t off = 0;
+            const std::string req_path = decode_minamioh_str(body, off, sess.salt, seq).value_or("01/NETBIO");
+            const auto f0 = WorldState::build_f1_netbio_file0();
+            const auto f1 = WorldState::build_f1_netbio_file1();
+            std::vector<std::uint8_t> out;
+            out.push_back(0x01u);
+            append_minamioh_str(out, req_path, sess.salt, seq);
+            append_u16_be(out, 2u);
+            append_u32_be(out, static_cast<std::uint32_t>(f0.size()));
+            append_u32_be(out, static_cast<std::uint32_t>(f1.size()));
+            send_packet(sess, 0x02u, 0x62u, 0x01u, seq, 0, out);
+        } else if (minor == 0x02u) {
+            // File 1 (SLUS-20765 0x001F5310..0x001F5504) NETBIO Chunk Read (max_chunk <= 754 = 0x02F2):
+            //   Req:  [u16_be file_idx][u32_be offset][u16_be max_chunk]
+            //   Resp: [u16_be file_idx][u32_be offset][minamioh_blob]
+            if (body.size() < 8u) {
+                send_packet(sess, 0x02u, 0x62u, 0x02u, seq, -1, {});
+                return;
+            }
+            const std::uint16_t file_idx = read_u16_be(body.data());
+            const std::uint32_t file_off = read_u32_be(body.data() + 2u);
+            const std::uint16_t max_chunk = read_u16_be(body.data() + 6u);
+            const std::vector<std::uint8_t> blob =
+                (file_idx == 0u) ? WorldState::build_f1_netbio_file0() : WorldState::build_f1_netbio_file1();
+            const std::size_t safe_off = std::min<std::size_t>(file_off, blob.size());
+            const std::size_t n = std::min<std::size_t>(std::min<std::size_t>(max_chunk, 754u), blob.size() - safe_off);
+
+            std::vector<std::uint8_t> out;
+            append_u16_be(out, file_idx);
+            append_u32_be(out, static_cast<std::uint32_t>(safe_off));
+            append_minamioh_blob(out, std::span<const std::uint8_t>(blob.data() + safe_off, n), sess.salt, seq);
+            send_packet(sess, 0x02u, 0x62u, 0x02u, seq, 0, out);
+        } else if (minor == 0x03u) {
+            // File 2 (SLUS-20984 0x001F9740..0x001F9A50) NETBIO Header:
+            //   [u8 status=1][minamioh_str path][u16_be count=1][u32_be size=6012]
+            std::size_t off = 0;
+            const std::string req_path = decode_minamioh_str(body, off, sess.salt, seq).value_or("04/NETBIO");
+            const auto blob = world_.build_f2_netbio_blob();
+            std::vector<std::uint8_t> out;
+            out.push_back(0x01u);
+            append_minamioh_str(out, req_path, sess.salt, seq);
+            append_u16_be(out, 1u);
+            append_u32_be(out, static_cast<std::uint32_t>(blob.size()));
+            send_packet(sess, 0x02u, 0x62u, 0x03u, seq, 0, out);
+        } else if (minor == 0x04u) {
+            // File 2 (SLUS-20984 0x001F9B20..0x001F9D64) NETBIO Chunk Read (max_chunk <= 754 = 0x02F2)
+            if (body.size() < 8u) {
+                send_packet(sess, 0x02u, 0x62u, 0x04u, seq, -1, {});
+                return;
+            }
+            const std::uint16_t file_idx = read_u16_be(body.data());
+            const std::uint32_t file_off = read_u32_be(body.data() + 2u);
+            const std::uint16_t max_chunk = read_u16_be(body.data() + 6u);
+            const auto blob = world_.build_f2_netbio_blob();
+            const std::size_t safe_off = std::min<std::size_t>(file_off, blob.size());
+            const std::size_t n = std::min<std::size_t>(std::min<std::size_t>(max_chunk, 754u), blob.size() - safe_off);
+
+            std::vector<std::uint8_t> out;
+            append_u16_be(out, file_idx);
+            append_u32_be(out, static_cast<std::uint32_t>(safe_off));
+            append_minamioh_blob(out, std::span<const std::uint8_t>(blob.data() + safe_off, n), sess.salt, seq);
+            send_packet(sess, 0x02u, 0x62u, 0x04u, seq, 0, out);
+        } else if (minor == 0x20u) {
+            // PAL File 2 (SLES-53319 0x001C6AA4..0x001C6B50): [u8 ok=1][u32_be count=0] -> keep @cee-auth
+            const std::uint8_t pal_auth_keep[5] = {0x01u, 0x00u, 0x00u, 0x00u, 0x00u};
+            send_packet(sess, 0x02u, 0x62u, 0x20u, seq, 0, pal_auth_keep);
         } else if (minor == 0x10u) {
             std::vector<std::uint8_t> zeros(68u, 0u);  // 17 * u32_be = keep ROM defaults
             send_packet(sess, 0x02u, 0x62u, 0x10u, seq, 0, zeros);
@@ -301,20 +399,42 @@ void App01Gate::handle_packet(ClientSession& sess,
         return;
     }
 
-    // 8. (0x63, 0x01..0x07) Client Post-Game Score / Telemetry Upload (SLUS_207.65 0x001F5CC0) -> record & ACK
+    // 8. (0x63, 0x01..0x07) Client Post-Game Score / Telemetry Upload
+    // Verified against SLUS_207.65 (0x0059BA40 + 0x001F5CC0) & SLUS_209.84 (0x001FD530):
+    //   [0] u8 cleared, [1] u8 mode, [2] u8 scenario_id, minamioh_str(login),
+    //   u8 alive_status, u8 character_id, u32_be clear_ticks (30 fps), u32_be result_points,
+    //   3 x { minamioh_str(mate_name), u8 mate_alive, u8 mate_character }, 8 x u32_be net_diag[8]
     if (major == 0x63u && pkt_type == 0x01u) {
-        if (minor == 0x01u && body.size() >= 17u) {
+        if (minor == 0x01u && body.size() >= 15u) {
             MatchClearRecord rec;
             rec.game = (sess.game_no == 4u) ? GameTitle::File2 : GameTitle::File1;
-            rec.scenario_id = body[1];
-            rec.difficulty = body[2];
+            rec.cleared = (body[0] != 0u);
+            rec.mode = body[1];
+            rec.difficulty = body[1];
+            rec.scenario_id = body[2];
             std::size_t off = 3u;
-            if (auto gsess = decode_minamioh_str(body, off, sess.salt, seq)) {
-                rec.gamesess = *gsess;
+            if (auto login_str = decode_minamioh_str(body, off, sess.salt, seq)) {
+                rec.login = *login_str;
+                rec.gamesess = *login_str;
                 if (off + 10u <= body.size()) {
-                    off += 2u;  // 2 status bytes before clear_time & result_points
-                    rec.clear_time_frames = read_u32_be(body.data() + off);
-                    rec.result_points = read_u32_be(body.data() + off + 4u);
+                    rec.alive_status = body[off];
+                    rec.character_id = body[off + 1u];
+                    rec.clear_time_frames = read_u32_be(body.data() + off + 2u);
+                    rec.result_points = read_u32_be(body.data() + off + 6u);
+                    off += 10u;
+
+                    for (std::size_t i = 0; i < 3u && off < body.size(); ++i) {
+                        auto mate_name = decode_minamioh_str(body, off, sess.salt, seq);
+                        if (!mate_name || off + 2u > body.size()) break;
+                        rec.teammates[i].name = *mate_name;
+                        rec.teammates[i].alive_status = body[off];
+                        rec.teammates[i].character_id = body[off + 1u];
+                        off += 2u;
+                    }
+                    for (std::size_t k = 0; k < 8u && off + 4u <= body.size(); ++k) {
+                        rec.net_diagnostics[k] = read_u32_be(body.data() + off);
+                        off += 4u;
+                    }
                 }
                 world_.record_match_result(std::move(rec));
             }
@@ -323,73 +443,58 @@ void App01Gate::handle_packet(ClientSession& sess,
         return;
     }
 
-    // 9. (0x65, 0x01..0x10) File 2 Dynamic PlazaTable (SLUS-20984 & SLES-53319)
+    // 9. (0x65, 0x01..0x10) File 2 Dynamic World & PlazaTable (SLUS-20984 & SLES-53319)
+    // Verified at SLUS_209.84 0x001FBC30..0x001FBE08 & 0x005B5EF0..0x005B5F2C:
+    //   0x6503 World entry: [minamioh_str world_host (max 62)][minamioh_str world_name (max 15)][8B rules][minamioh_str desc]
+    //   0x6504 queries Plazas/Areas for world_host (returning all 10 File 2 Plazas matching the 6,012B NETBIO blob).
     if (major == 0x65u && pkt_type == 0x01u) {
         const auto& plazas = world_.plazas(GameTitle::File2);
-        struct CatGroup {
-            std::string name;
-            std::string short_id;
-            std::vector<const PlazaDefinition*> entries;
-        };
-        std::vector<CatGroup> cats;
-        for (const auto& p : plazas) {
-            auto it = std::find_if(cats.begin(), cats.end(), [&](const CatGroup& c) { return c.name == p.category_name; });
-            if (it == cats.end()) {
-                cats.push_back({p.category_name, p.category_short_id, {&p}});
-            } else {
-                it->entries.push_back(&p);
-            }
-        }
 
-        if (minor == 0x01u) {
+        if (minor == 0x01u || minor == 0x02u) {
             // Table revision: [u8 changed=1][u32_be 0][u32_be rev=1]
             std::vector<std::uint8_t> out;
             out.push_back(0x01u);
             append_u32_be(out, 0u);
             append_u32_be(out, 1u);
-            send_packet(sess, 0x02u, 0x65u, 0x01u, seq, 0, out);
+            send_packet(sess, 0x02u, 0x65u, minor, seq, 0, out);
             return;
         }
         if (minor == 0x03u) {
             const std::uint16_t off_idx = (body.size() >= 2u) ? read_u16_be(body.data()) : 0u;
             const std::uint16_t max_cnt = (body.size() >= 4u) ? read_u16_be(body.data() + 2u) : 8u;
-            const std::size_t start = std::min<std::size_t>(off_idx, cats.size());
-            const std::size_t cnt = std::min<std::size_t>(max_cnt, cats.size() - start);
+            const std::size_t total_worlds = 1u;
+            const std::size_t start = std::min<std::size_t>(off_idx, total_worlds);
+            const std::size_t cnt = std::min<std::size_t>(max_cnt, total_worlds - start);
 
             std::vector<std::uint8_t> out;
-            append_u16_be(out, static_cast<std::uint16_t>(cats.size()));
+            append_u16_be(out, static_cast<std::uint16_t>(total_worlds));
             append_u16_be(out, static_cast<std::uint16_t>(start));
             out.push_back(static_cast<std::uint8_t>(cnt));
             for (std::size_t i = 0; i < cnt; ++i) {
-                const auto& c = cats[start + i];
-                append_minamioh_str(out, c.name, sess.salt, seq);
-                append_minamioh_str(out, c.short_id, sess.salt, seq);
+                append_minamioh_str(out, opts_.public_ip, sess.salt, seq);  // +0x20: World SNAP host / IP
+                append_minamioh_str(out, "UMBRELLANET", sess.salt, seq);    // +0x5F: World display name
                 out.insert(out.end(), 8u, 0u);
-                append_minamioh_str(out, "<BODY>" + c.name + "<END>", sess.salt, seq);
+                append_minamioh_str(
+                    out, "<BODY>UmbrellaNet File #2 Cross-Region World<END>", sess.salt, seq);
             }
             send_packet(sess, 0x02u, 0x65u, 0x03u, seq, 0, out);
             return;
         }
-        if (minor == 0x02u) {
-            std::vector<std::uint8_t> out;
-            out.push_back(0x01u);
-            append_u32_be(out, 0u);
-            append_u32_be(out, 1u);
-            send_packet(sess, 0x02u, 0x65u, 0x02u, seq, 0, out);
-            return;
-        }
         if (minor == 0x04u) {
-            std::size_t off = 0;
             const std::uint16_t p_off = (body.size() >= 2u) ? read_u16_be(body.data()) : 0u;
-            const std::uint16_t max_cnt = (body.size() >= 4u) ? read_u16_be(body.data() + 2u) : 8u;
-            off = 4u;
-            const auto cat_name = decode_minamioh_str(body, off, sess.salt, seq).value_or("");
+            const std::uint16_t max_cnt = (body.size() >= 4u) ? read_u16_be(body.data() + 2u) : 10u;
+            std::size_t off = 4u;
+            const std::string world_or_cat = decode_minamioh_str(body, off, sess.salt, seq).value_or("");
 
             std::vector<const PlazaDefinition*> list;
-            for (const auto& c : cats) {
-                if (c.name == cat_name) {
-                    list = c.entries;
-                    break;
+            if (world_or_cat.empty() || world_or_cat == opts_.public_ip || world_or_cat == "UMBRELLANET") {
+                for (const auto& p : plazas) list.push_back(&p);
+            } else {
+                for (const auto& p : plazas) {
+                    if (p.category_name == world_or_cat) list.push_back(&p);
+                }
+                if (list.empty()) {
+                    for (const auto& p : plazas) list.push_back(&p);
                 }
             }
             const std::size_t start = std::min<std::size_t>(p_off, list.size());
@@ -405,9 +510,9 @@ void App01Gate::handle_packet(ClientSession& sess,
                 append_minamioh_str(out, p.display_name, sess.salt, seq);
                 out.insert(out.end(), p.rules.begin(), p.rules.end());
                 append_minamioh_str(out, p.description, sess.salt, seq);
-                append_u16_be(out, 0u);     // flags_128
-                append_u16_be(out, 100u);   // max_players
-                append_u32_be(out, 0u);     // attr_130
+                append_u16_be(out, 0u);    // flags_128
+                append_u16_be(out, 100u);  // max_players
+                append_u32_be(out, 0u);    // attr_130
             }
             send_packet(sess, 0x02u, 0x65u, 0x04u, seq, 0, out);
             return;

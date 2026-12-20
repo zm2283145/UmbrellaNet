@@ -311,14 +311,17 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
         return;
     }
 
-    // --- US & PAL Mini-Browser Account Registration (regweb.reo.capcom.sf.yav4.com/reweb/index.jsp) ---
+    // --- US & PAL Mini-Browser Notice Board, Rankings & Account Portal (regweb.reo.capcom.sf.yav4.com/reweb/*) ---
     if (path == "/reweb/index.jsp" || path == "/reweb/" || path == "/") {
         const std::string html =
-            "<HTML><HEAD><TITLE>UmbrellaNet Account Registration</TITLE></HEAD>"
+            "<HTML><HEAD><TITLE>UmbrellaNet Notice Board &amp; Portal</TITLE></HEAD>"
             "<!--<GAME-STYLE>\"BACK=ON:AMUSA_MENU_BACK\"</GAME-STYLE>-->"
-            "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66CCFF\">"
+            "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66CCFF\" VLINK=\"#66CCFF\">"
             "<CENTER><IMG SRC=\"http://regweb.reo.capcom.sf.yav4.com/reweb/bg.png\" WIDTH=\"256\" HEIGHT=\"112\"><BR>"
-            "<H3>UMBRELLANET ACCOUNT PORTAL</H3>"
+            "<H3>UMBRELLANET NOTICE BOARD &amp; PORTAL</H3>"
+            "<P><A HREF=\"/reweb/signup\">[ Account Setup ]</A> | "
+            "<A HREF=\"/reweb/rankings/f1/DATABASE.HTM\">[ Outbreak Rankings ]</A> | "
+            "<A HREF=\"/reweb/rankings/f2/DATABASE.HTM\">[ File #2 Rankings ]</A></P>"
             "<P>Create or update your Resident Evil Outbreak SNAP login:</P>"
             "<FORM METHOD=\"POST\" ACTION=\"/reweb/register\">"
             "<TABLE BORDER=\"0\" CELLPADDING=\"4\">"
@@ -331,6 +334,57 @@ void HttpPortal::dispatch_request(std::uint32_t conn_id,
             "</TABLE></FORM>"
             "<P><A HREF=\"AMUSA_MENU_BACK\">Return to Menu</A></P>"
             "</CENTER></BODY></HTML>";
+        send_http(conn_id, 200, "OK", "text/html", html, true);
+        return;
+    }
+    if (path == "/reweb/signup") {
+        const std::string html =
+            "<HTML><HEAD><TITLE>UmbrellaNet Account Registration</TITLE></HEAD>"
+            "<!--<GAME-STYLE>\"BACK=ON:AMUSA_MENU_BACK\"</GAME-STYLE>-->"
+            "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66CCFF\" VLINK=\"#66CCFF\">"
+            "<CENTER><IMG SRC=\"http://regweb.reo.capcom.sf.yav4.com/reweb/bg.png\" WIDTH=\"256\" HEIGHT=\"112\"><BR>"
+            "<H3>UMBRELLANET ACCOUNT SETUP</H3>"
+            "<P>Register a new SNAP User ID or update your password:</P>"
+            "<FORM METHOD=\"POST\" ACTION=\"/reweb/register\">"
+            "<TABLE BORDER=\"0\" CELLPADDING=\"4\">"
+            "<TR><TD>User ID:</TD><TD><!--INPUT-ID-->"
+            "<INPUT TYPE=\"TEXT\" NAME=\"username\" SIZE=\"16\" MAXLENGTH=\"14\"></TD></TR>"
+            "<TR><TD>Password:</TD><TD><!--INPUT-PWD-->"
+            "<INPUT TYPE=\"PASSWORD\" NAME=\"password\" SIZE=\"16\" MAXLENGTH=\"14\"></TD></TR>"
+            "<TR><TD COLSPAN=\"2\" ALIGN=\"CENTER\">"
+            "<INPUT TYPE=\"SUBMIT\" NAME=\"submit\" VALUE=\"Save Account\"></TD></TR>"
+            "</TABLE></FORM>"
+            "<P><A HREF=\"/reweb/index.jsp\">Notice Board &amp; Rankings</A> | "
+            "<A HREF=\"AMUSA_MENU_BACK\">Return to Menu</A></P>"
+            "</CENTER></BODY></HTML>";
+        send_http(conn_id, 200, "OK", "text/html", html, true);
+        return;
+    }
+    if (path == "/reweb/rankings" || path == "/reweb/rankings/") {
+        const std::string html =
+            "<HTML><HEAD><TITLE>UmbrellaNet Rankings</TITLE></HEAD>"
+            "<!--<GAME-STYLE>\"BACK=ON:AMUSA_MENU_BACK\"</GAME-STYLE>-->"
+            "<BODY BGCOLOR=\"#000000\" TEXT=\"#FFFFFF\" LINK=\"#66CCFF\"><CENTER>"
+            "<H3>UMBRELLANET SURVIVOR RANKINGS</H3>"
+            "<P><A HREF=\"/reweb/rankings/f1/DATABASE.HTM\">Resident Evil Outbreak (File #1)</A></P>"
+            "<P><A HREF=\"/reweb/rankings/f2/DATABASE.HTM\">Resident Evil Outbreak File #2</A></P>"
+            "<P><A HREF=\"/reweb/index.jsp\">Back to Notice Board</A> | "
+            "<A HREF=\"AMUSA_MENU_BACK\">Return to Menu</A></P>"
+            "</CENTER></BODY></HTML>";
+        send_http(conn_id, 200, "OK", "text/html", html, true);
+        return;
+    }
+    if (path.starts_with("/reweb/rankings/f1") || path.starts_with("/reweb/rankings/f2")) {
+        const bool is_f2 = path.starts_with("/reweb/rankings/f2");
+        const std::string_view pfx = is_f2 ? "/reweb/rankings/f2" : "/reweb/rankings/f1";
+        std::string_view sub = path.substr(pfx.size());
+        if (!sub.empty() && sub.front() == '/') sub.remove_prefix(1);
+        if (sub.empty()) sub = "DATABASE.HTM";
+        const std::string html = world_.render_database_page(
+            is_f2 ? GameTitle::File2 : GameTitle::File1,
+            sub,
+            is_f2 ? "/reweb/rankings/f2/" : "/reweb/rankings/f1/",
+            "/reweb/index.jsp");
         send_http(conn_id, 200, "OK", "text/html", html, true);
         return;
     }

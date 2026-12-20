@@ -92,6 +92,7 @@ private:
         std::uint64_t created_ms = 0;
         std::uint64_t last_seen_ms = 0;
         std::vector<RetransmitEntry> tx_window;
+        std::vector<std::uint32_t> pending_leaves;  // Queued cmd 0x07 room-peer leaves while GAME.BIN overwrites NETWK.BIN
     };
 
     void handle_datagram(std::uint32_t peer_ip, std::uint16_t peer_port, std::span<const std::uint8_t> bytes);
@@ -132,6 +133,10 @@ private:
     SnapSession* find_session_by_user(std::uint32_t user_id);
     SnapSession* find_session_by_endpoint(std::uint32_t peer_ip, std::uint16_t peer_port);
     std::uint32_t channel_population(const AreaChannel& ch) const;
+    void deliver_or_queue_room_leave(SnapSession& peer_sess, std::uint32_t departed_uid);
+    void broadcast_lobby_room_created(std::uint32_t channel_oid, std::uint32_t actor_uid, const GameRoom& room);
+    void broadcast_lobby_room_destroyed(std::uint32_t channel_oid, std::uint32_t actor_uid, std::uint32_t room_oid);
+    void broadcast_f2_area_member_event(std::uint32_t channel_oid, std::uint32_t actor_uid, bool joined);
 
     const ServerOptions& opts_;
     WorldState& world_;

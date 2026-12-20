@@ -332,16 +332,18 @@ void test_app01_f1_and_f2_walkthrough(std::uint16_t app01_port) {
         const auto pb60 = cli.recv_exact(read_u16_be(p60.data()));
         REQUIRE(p60[3] == 0x60u && pb60[0] == 0x00u);
 
-        // Fetch Categories (0x65, 0x03)
+        // Fetch World list (0x65, 0x03) -> advertises public_ip ("127.0.0.1") as World host + "UMBRELLANET" name
         const std::uint8_t req_cats[12] = {0, 4, 0x01, 0x65, 0x03, 20u, 0, 0xFF, 0, 0, 0, 8};
         cli.send_all(req_cats);
         const auto chdr = cli.recv_exact(8);
         const auto cbody = cli.recv_exact(read_u16_be(chdr.data()));
-        const std::uint16_t total_cats = read_u16_be(cbody.data());
-        REQUIRE(total_cats == 4u && cbody[4] == 4u);
+        const std::uint16_t total_worlds = read_u16_be(cbody.data());
+        REQUIRE(total_worlds == 1u && cbody[4] == 1u);
         std::size_t off = 5u;
-        const auto first_cat = decode_minamioh_str(cbody, off, salt, chdr[5]);
-        REQUIRE(first_cat.has_value() && *first_cat == "Standard Mode");
+        const auto world_host = decode_minamioh_str(cbody, off, salt, chdr[5]);
+        const auto world_name = decode_minamioh_str(cbody, off, salt, chdr[5]);
+        REQUIRE(world_host.has_value() && *world_host == "127.0.0.1");
+        REQUIRE(world_name.has_value() && *world_name == "UMBRELLANET");
 
         // Fetch Plazas in "Cross-Region" category (0x65, 0x04)
         std::vector<std::uint8_t> req_pl_b = {0, 0, 0, 8};
@@ -506,7 +508,8 @@ struct SnapClientHelper {
                                           std::uint8_t cmd,
                                           std::span<const std::uint8_t> body) {
         SnapService::WirePacket p{};
-        const std::uint8_t expected_corr = static_cast<std::uint8_t>(corr++);
+        const std::uint8_t expected_corr = corr++;
+        if (corr == 0u) corr = 1u;
         p.flags = static_cast<std::uint16_t>(base_flags | 0x8000u | (has_srv_seq ? 0x4000u : 0u));
         p.corr_id = expected_corr;
         p.cmd = cmd;
@@ -516,9 +519,10 @@ struct SnapClientHelper {
         p.payload.assign(body.begin(), body.end());
         const SnapService::WirePacket arr[1] = {p};
         REQUIRE(udp.send_to(srv_ip, srv_port, SnapService::serialize_datagram(arr)));
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 12; ++i) {
             auto rp = recv_push();
-            if (rp.cmd == cmd || ((rp.cmd == 0x28u || rp.cmd == 0x27u) && rp.corr_id == expected_corr)) {
+            if (rp.session_id == session_id &&
+                (rp.cmd == cmd || ((rp.cmd == 0x28u || rp.cmd == 0x27u) && rp.corr_id == expected_corr))) {
                 return rp;
             }
         }
@@ -1212,12 +1216,12 @@ void test_end_to_end_server_and_cross_region_bridge() {
                 if (ph[3] == 0x60u && ph[4] == 0x01u) break;
             }
 
-            // (0x63, 0x01) post-game clear upload: Scenario 3, Hard, clear_time = 54000 frames (15m 0s), 4250 P
-            std::vector<std::uint8_t> b63 = {1u, 3u, 2u};
-            append_minamioh_str(b63, "000000000000009", salt, 30u);
+            // (0x63, 0x01) post-game clear upload: cleared=1, mode=0 (Scenario Mode), scenario=3 (The Hive), 27000 ticks (15m 0s @ 30fps), 4250 P
+            std::vector<std::uint8_t> b63 = {1u, 0u, 3u};
+            append_minamioh_str(b63, "david@cei-auth", salt, 30u);
             b63.push_back(1u);
-            b63.push_back(0u);
-            append_u32_be(b63, 54000u);
+            b63.push_back(4u);  // David King
+            append_u32_be(b63, 27000u);
             append_u32_be(b63, 4250u);
             std::vector<std::uint8_t> q63 = {0, 0, 0x01, 0x63, 0x01, 30u, 0, 0xFF};
             write_u16_be(q63.data(), static_cast<std::uint16_t>(b63.size()));
@@ -1758,6 +1762,554 @@ void test_end_to_end_server_and_cross_region_bridge() {
         REQUIRE(st_json.find("\"personal_item_icon\":\"personal_mark\"") != std::string::npos);
 
         srv.stop();
+    }
+
+    // 12. Verify Multi-Page DATABASE & regweb Notice Board, Full 0x6301 Teammate/Points/Clear-Time Leaderboards,
+    //     NETBIO (0x6201/0x6202 & 0x6203/0x6204 6,012B), 896B UDP Cap, In-Game Callback Guard + pending_leaves,
+    //     File 2 0B-Profile Login, 40B cmd 0x49 STAT Mask, 272B cmd 0x25 Friend Search, & cmd 0x10 +4 Zeroing:
+    {
+        const std::string rank_json_file = "D:\\Claude\\UmbrellaNet\\build\\test_rankings_persist.json";
+        std::remove(rank_json_file.c_str());
+
+        std::size_t cb_count = 0;
+        MatchClearRecord last_cb_rec{};
+
+        ServerOptions dopts;
+        dopts.bind_ip = "127.0.0.1";
+        dopts.public_ip = "127.0.0.1";
+        dopts.http_port = 0;
+        dopts.app01_tcp_port = 0;
+        dopts.snap_udp_port = 0;
+        dopts.f1_lbs_tcp_port = 0;
+        dopts.f1_gs_tcp_port = 0;
+        dopts.f2_lbs_tcp_port = 0;
+        dopts.f2_gs_tcp_port = 0;
+        dopts.rankings_json_path = rank_json_file;
+        dopts.match_result_callback = [&](const MatchClearRecord& r) {
+            ++cb_count;
+            last_cb_rec = r;
+        };
+
+        UmbrellaNetServer dsrv(dopts);
+        std::string derr;
+        REQUIRE(dsrv.start_background(&derr));
+        const auto dp = dsrv.bound_ports();
+        dsrv.create_or_update_account("offlinepal", "pw123");
+
+        auto open_app01 = [&](std::uint8_t game_no, std::uint16_t& out_salt) {
+            BlockingTcpClient cli("127.0.0.1", dp.app01_tcp_port);
+            const auto h1 = cli.recv_exact(8);
+            const std::uint8_t ack1[8] = {0, 0, 0x02, 0x10, 0x01, h1[5], 0, 0xFF};
+            cli.send_all(ack1);
+            const auto h2 = cli.recv_exact(8);
+            const auto b2 = cli.recv_exact(2);
+            out_salt = read_u16_be(b2.data());
+
+            std::vector<std::uint8_t> sa;
+            append_minamioh_str(sa, "SLUS-TEST", out_salt, h2[5]);
+            sa.push_back(game_no);
+            sa.push_back(0x01u);
+            append_minamioh_str(sa, "1000", out_salt, h2[5]);
+            sa.insert(sa.end(), {1, 1, 1, 1});
+            std::vector<std::uint8_t> pkt2 = {0, 0, 0x02, 0x10, 0x02, h2[5], 0, 0xFF};
+            write_u16_be(pkt2.data(), static_cast<std::uint16_t>(sa.size()));
+            pkt2.insert(pkt2.end(), sa.begin(), sa.end());
+            cli.send_all(pkt2);
+
+            for (int k = 0; k < 2; ++k) {
+                const auto ph = cli.recv_exact(8);
+                const std::uint16_t plen = read_u16_be(ph.data());
+                if (plen) (void)cli.recv_exact(plen);
+                if (ph[3] == 0x60u && ph[4] == 0x01u) break;
+            }
+            return cli;
+        };
+
+        // 12a. File 1 NETBIO (0x6201/0x6202) + Full 0x6301 Teammate/Diagnostics Report + Multi-page lbs://01/*
+        {
+            std::uint16_t salt = 0;
+            auto cli = open_app01(0x01u, salt);
+
+            // Request (0x62, 0x01) "01/NETBIO"
+            std::vector<std::uint8_t> b6201;
+            append_minamioh_str(b6201, "01/NETBIO", salt, 10u);
+            std::vector<std::uint8_t> q6201 = {0, 0, 0x01, 0x62, 0x01, 10u, 0, 0xFF};
+            write_u16_be(q6201.data(), static_cast<std::uint16_t>(b6201.size()));
+            q6201.insert(q6201.end(), b6201.begin(), b6201.end());
+            cli.send_all(q6201);
+
+            const auto h6201 = cli.recv_exact(8);
+            const auto p6201 = cli.recv_exact(read_u16_be(h6201.data()));
+            REQUIRE(h6201[2] == 0x02u && h6201[3] == 0x62u && h6201[4] == 0x01u);
+            REQUIRE(p6201[0] == 0x01u);
+            std::size_t off = 1u;
+            REQUIRE(decode_minamioh_str(p6201, off, salt, h6201[5]).value_or("") == "01/NETBIO");
+            REQUIRE(read_u16_be(p6201.data() + off) == 2u);
+            const std::uint32_t f0_sz = read_u32_be(p6201.data() + off + 2u);
+            const std::uint32_t f1_sz = read_u32_be(p6201.data() + off + 6u);
+            REQUIRE(f0_sz > 0x0E08u && f0_sz <= 8192u && f1_sz == 64u);
+
+            auto fetch_netbio_file = [&](std::uint8_t minor_cmd, std::uint16_t fidx, std::uint32_t total_sz, std::uint8_t& seq_io) {
+                std::vector<std::uint8_t> full;
+                while (full.size() < total_sz) {
+                    const std::uint8_t s = seq_io++;
+                    std::vector<std::uint8_t> rb;
+                    append_u16_be(rb, fidx);
+                    append_u32_be(rb, static_cast<std::uint32_t>(full.size()));
+                    append_u16_be(rb, 754u);
+                    std::vector<std::uint8_t> rq = {0, 8, 0x01, 0x62, minor_cmd, s, 0, 0xFF};
+                    rq.insert(rq.end(), rb.begin(), rb.end());
+                    cli.send_all(rq);
+                    const auto rh = cli.recv_exact(8);
+                    const auto rp = cli.recv_exact(read_u16_be(rh.data()));
+                    REQUIRE(read_u16_be(rp.data()) == fidx);
+                    REQUIRE(read_u32_be(rp.data() + 2u) == full.size());
+                    std::size_t boff = 6u;
+                    const auto chunk = decode_minamioh_str(rp, boff, salt, rh[5]);
+                    REQUIRE(chunk.has_value() && !chunk->empty());
+                    full.insert(full.end(), chunk->begin(), chunk->end());
+                }
+                return full;
+            };
+
+            std::uint8_t seq_nb = 11u;
+            const auto f0_rx = fetch_netbio_file(0x02u, 0u, f0_sz, seq_nb);
+            const auto f1_rx = fetch_netbio_file(0x02u, 1u, f1_sz, seq_nb);
+            REQUIRE(f0_rx == WorldState::build_f1_netbio_file0());
+            REQUIRE(f1_rx == WorldState::build_f1_netbio_file1());
+            // Slot 1 title at +72 + 3 == "Outbreak", File 1 editable rules at +0..+3 == 1, show_ff at +7 == 1
+            REQUIRE(std::memcmp(f0_rx.data() + 72u + 3u, "Outbreak", 8u) == 0);
+            REQUIRE(f1_rx[0] == 1u && f1_rx[7] == 1u && f1_rx[0x14] == 1u && f1_rx[0x15] == 1u);
+
+            // Upload two full retail 0x6301 reports for "kevin7@cei-auth" on Scenario 1 (Outbreak):
+            // Run 1: 18000 ticks (10m 00s @ 30fps), 3000 P, teammates Yoko (alive), Mark (dead/RIP), Jim (alive)
+            // Run 2: 15300 ticks (8m 30s @ 30fps -> FASTER!), 3500 P -> Total Points = 6500 P, Best Time = 8m 30s!
+            auto send_full_6301 = [&](std::uint8_t seq_n, std::uint32_t ticks, std::uint32_t pts) {
+                std::vector<std::uint8_t> b = {1u, 0u, 1u};  // cleared=1, mode=0 (Scenario), scenario=1 (Outbreak)
+                append_minamioh_str(b, "kevin7@cei-auth", salt, seq_n);
+                b.push_back(1u);  // alive
+                b.push_back(0u);  // Kevin
+                append_u32_be(b, ticks);
+                append_u32_be(b, pts);
+                append_minamioh_str(b, "yoko_p2", salt, seq_n);
+                b.push_back(1u);
+                b.push_back(6u);  // Yoko alive
+                append_minamioh_str(b, "mark_p3", salt, seq_n);
+                b.push_back(0u);
+                b.push_back(1u);  // Mark RIP
+                append_minamioh_str(b, "", salt, seq_n);
+                b.push_back(0u);
+                b.push_back(0u);
+                for (std::uint32_t d = 0; d < 8u; ++d) append_u32_be(b, 100u + d);
+
+                std::vector<std::uint8_t> q = {0, 0, 0x01, 0x63, 0x01, seq_n, 0, 0xFF};
+                write_u16_be(q.data(), static_cast<std::uint16_t>(b.size()));
+                q.insert(q.end(), b.begin(), b.end());
+                cli.send_all(q);
+                const auto ack = cli.recv_exact(8);
+                REQUIRE(ack[2] == 0x02u && ack[3] == 0x63u && ack[4] == 0x01u);
+            };
+            send_full_6301(30u, 18000u, 3000u);
+            send_full_6301(31u, 15300u, 3500u);
+            REQUIRE(cb_count == 2u && last_cb_rec.login == "kevin7" && last_cb_rec.teammates[0].name == "yoko_p2");
+            REQUIRE(last_cb_rec.net_diagnostics[7] == 107u);
+
+            auto fetch_lbs_page = [&](std::string_view path, std::uint8_t& seq_io) {
+                const std::uint8_t s1 = seq_io++;
+                std::vector<std::uint8_t> b1;
+                append_u32_be(b1, 0u);
+                append_minamioh_str(b1, path, salt, s1);
+                std::vector<std::uint8_t> q1 = {0, 0, 0x01, 0x61, 0x01, s1, 0, 0xFF};
+                write_u16_be(q1.data(), static_cast<std::uint16_t>(b1.size()));
+                q1.insert(q1.end(), b1.begin(), b1.end());
+                cli.send_all(q1);
+                const auto h1 = cli.recv_exact(8);
+                const auto p1 = cli.recv_exact(read_u16_be(h1.data()));
+                REQUIRE(p1[0] == 0x01u);
+                std::size_t o1 = 5u;
+                (void)decode_minamioh_str(p1, o1, salt, h1[5]);
+                const std::uint32_t total_len = read_u32_be(p1.data() + o1);
+                REQUIRE(total_len > 0u && total_len <= 0x8000u);
+
+                std::string page;
+                while (page.size() < total_len) {
+                    const std::uint8_t s2 = seq_io++;
+                    std::vector<std::uint8_t> b2;
+                    append_minamioh_str(b2, path, salt, s2);
+                    append_u32_be(b2, static_cast<std::uint32_t>(page.size()));
+                    append_u16_be(b2, 1024u);
+                    std::vector<std::uint8_t> q2 = {0, 0, 0x01, 0x61, 0x02, s2, 0, 0xFF};
+                    write_u16_be(q2.data(), static_cast<std::uint16_t>(b2.size()));
+                    q2.insert(q2.end(), b2.begin(), b2.end());
+                    cli.send_all(q2);
+                    const auto h2 = cli.recv_exact(8);
+                    const auto p2 = cli.recv_exact(read_u16_be(h2.data()));
+                    std::size_t o2 = 0;
+                    (void)decode_minamioh_str(p2, o2, salt, h2[5]);
+                    o2 += 4u;
+                    const auto chunk = decode_minamioh_str(p2, o2, salt, h2[5]);
+                    REQUIRE(chunk.has_value() && !chunk->empty());
+                    page.append(*chunk);
+                }
+                return page;
+            };
+
+            std::uint8_t seq_p = 40u;
+            const std::string db_idx = fetch_lbs_page("01/DATABASE.HTM", seq_p);
+            const std::string db_pts = fetch_lbs_page("01/RANK_PTS.HTM", seq_p);
+            const std::string db_clr = fetch_lbs_page("01/RANK_CLR_1.HTM", seq_p);
+            REQUIRE(db_idx.find("lbs://lbs/01/RANK_PTS.HTM") != std::string::npos);
+            REQUIRE(db_idx.find("lbs://lbs/01/RANK_CLR_1.HTM") != std::string::npos);
+            REQUIRE(db_pts.find("6500 P") != std::string::npos);  // Cumulative 3000 + 3500!
+            REQUIRE(db_clr.find("8m 30s") != std::string::npos);  // Best clear 15300 / 30fps = 8m 30s!
+            REQUIRE(db_clr.find("yoko_p2(Yoko)") != std::string::npos);
+            REQUIRE(db_clr.find("mark_p3(Mark/RIP)") != std::string::npos);
+            cli.close();
+        }
+
+        // 12b. File 2 & PAL app01 (0x6110 regweb signup override, 0x6220 PAL auth, 06/02/* language TOP_INFOR & DATABASE, 6,012B 0x6203/0x6204)
+        {
+            std::uint16_t salt = 0;
+            auto cli = open_app01(0x04u, salt);
+
+            // (0x61, 0x10) -> replaces stage6.sega.com with http://regweb.reo.capcom.sf.yav4.com/reweb/signup
+            const std::uint8_t q6110[8] = {0, 0, 0x01, 0x61, 0x10, 50u, 0, 0xFF};
+            cli.send_all(q6110);
+            const auto h6110 = cli.recv_exact(8);
+            const auto p6110 = cli.recv_exact(read_u16_be(h6110.data()));
+            std::size_t o6110 = 2u;
+            const auto reg_url = decode_minamioh_str(p6110, o6110, salt, h6110[5]);
+            REQUIRE(reg_url.has_value() && *reg_url == "http://regweb.reo.capcom.sf.yav4.com/reweb/signup");
+
+            // PAL (0x62, 0x20) -> [0x01, 0, 0, 0, 0]
+            const std::uint8_t q6220[9] = {0, 1, 0x01, 0x62, 0x20, 51u, 0, 0xFF, 0x01};
+            cli.send_all(q6220);
+            const auto h6220 = cli.recv_exact(8);
+            const auto p6220 = cli.recv_exact(read_u16_be(h6220.data()));
+            REQUIRE(p6220.size() == 5u && p6220[0] == 0x01u && read_u32_be(p6220.data() + 1u) == 0u);
+
+            // PAL language-indexed "06/02/TOP_INFOR.HTM" & "06/02/DATABASE.HTM"
+            std::vector<std::uint8_t> bi;
+            append_u32_be(bi, 0u);
+            append_minamioh_str(bi, "06/02/TOP_INFOR.HTM", salt, 52u);
+            std::vector<std::uint8_t> qi = {0, 0, 0x01, 0x61, 0x01, 52u, 0, 0xFF};
+            write_u16_be(qi.data(), static_cast<std::uint16_t>(bi.size()));
+            qi.insert(qi.end(), bi.begin(), bi.end());
+            cli.send_all(qi);
+            const auto hi = cli.recv_exact(8);
+            const auto pi = cli.recv_exact(read_u16_be(hi.data()));
+            std::size_t oi = 5u;
+            (void)decode_minamioh_str(pi, oi, salt, hi[5]);
+            REQUIRE(read_u32_be(pi.data() + oi) == dopts.f2_top_infor.size());
+
+            std::vector<std::uint8_t> bdb2;
+            append_minamioh_str(bdb2, "06/02/DATABASE.HTM", salt, 53u);
+            append_u32_be(bdb2, 0u);
+            append_u16_be(bdb2, 2048u);
+            std::vector<std::uint8_t> qdb2 = {0, 0, 0x01, 0x61, 0x02, 53u, 0, 0xFF};
+            write_u16_be(qdb2.data(), static_cast<std::uint16_t>(bdb2.size()));
+            qdb2.insert(qdb2.end(), bdb2.begin(), bdb2.end());
+            cli.send_all(qdb2);
+            const auto hdb2 = cli.recv_exact(8);
+            const auto pdb2 = cli.recv_exact(read_u16_be(hdb2.data()));
+            std::size_t odb2 = 0;
+            (void)decode_minamioh_str(pdb2, odb2, salt, hdb2[5]);
+            odb2 += 4u;
+            const std::string pal_db = decode_minamioh_str(pdb2, odb2, salt, hdb2[5]).value_or("");
+            REQUIRE(pal_db.find("lbs://lbs/06/02/RANK_PTS.HTM") != std::string::npos);
+
+            // File 2 (0x62, 0x03) + (0x62, 0x04) -> exact 6,012-byte Area & room-rule configuration blob!
+            std::vector<std::uint8_t> b6203;
+            append_minamioh_str(b6203, "04/NETBIO", salt, 54u);
+            std::vector<std::uint8_t> q6203 = {0, 0, 0x01, 0x62, 0x03, 54u, 0, 0xFF};
+            write_u16_be(q6203.data(), static_cast<std::uint16_t>(b6203.size()));
+            q6203.insert(q6203.end(), b6203.begin(), b6203.end());
+            cli.send_all(q6203);
+            const auto h6203 = cli.recv_exact(8);
+            const auto p6203 = cli.recv_exact(read_u16_be(h6203.data()));
+            REQUIRE(p6203[0] == 0x01u);
+            std::size_t o6203 = 1u;
+            REQUIRE(decode_minamioh_str(p6203, o6203, salt, h6203[5]).value_or("") == "04/NETBIO");
+            REQUIRE(read_u16_be(p6203.data() + o6203) == 1u);
+            REQUIRE(read_u32_be(p6203.data() + o6203 + 2u) == 6012u);
+
+            std::vector<std::uint8_t> f2_blob;
+            std::uint8_t s64 = 55u;
+            while (f2_blob.size() < 6012u) {
+                const std::uint8_t sn = s64++;
+                std::vector<std::uint8_t> rb;
+                append_u16_be(rb, 0u);
+                append_u32_be(rb, static_cast<std::uint32_t>(f2_blob.size()));
+                append_u16_be(rb, 754u);
+                std::vector<std::uint8_t> rq = {0, 8, 0x01, 0x62, 0x04, sn, 0, 0xFF};
+                rq.insert(rq.end(), rb.begin(), rb.end());
+                cli.send_all(rq);
+                const auto rh = cli.recv_exact(8);
+                const auto rp = cli.recv_exact(read_u16_be(rh.data()));
+                std::size_t boff = 6u;
+                const auto chunk = decode_minamioh_str(rp, boff, salt, rh[5]);
+                REQUIRE(chunk.has_value() && !chunk->empty());
+                f2_blob.insert(f2_blob.end(), chunk->begin(), chunk->end());
+            }
+            REQUIRE(f2_blob.size() == 6012u);
+            REQUIRE(std::memcmp(f2_blob.data() + 0x01Cu, "FREE AREA 1", 11u) == 0);
+            REQUIRE(std::memcmp(f2_blob.data() + 9u * 484u + 0x01Cu, "UMBRELLA LAB", 12u) == 0);
+            REQUIRE(std::memcmp(f2_blob.data() + 0x12FCu, "Nightmare", 9u) == 0);
+            cli.close();
+        }
+
+        // 12c. /reweb/index.jsp Notice Board Hub + /reweb/signup + /reweb/rankings/* + JSON Persistence reload
+        {
+            const std::string idx_html = http_request(dp.http_port, "GET", "/reweb/index.jsp");
+            REQUIRE(idx_html.find("/reweb/signup") != std::string::npos);
+            REQUIRE(idx_html.find("/reweb/rankings/f1/DATABASE.HTM") != std::string::npos);
+            REQUIRE(idx_html.find("/reweb/rankings/f2/DATABASE.HTM") != std::string::npos);
+
+            const std::string signup_html = http_request(dp.http_port, "GET", "/reweb/signup");
+            REQUIRE(signup_html.find("ACTION=\"/reweb/register\"") != std::string::npos);
+
+            const std::string r_pts = http_request(dp.http_port, "GET", "/reweb/rankings/f1/RANK_PTS.HTM");
+            const std::string r_clr = http_request(dp.http_port, "GET", "/reweb/rankings/f1/RANK_CLR_1.HTM");
+            REQUIRE(r_pts.find("6500 P") != std::string::npos);
+            REQUIRE(r_clr.find("8m 30s") != std::string::npos);
+
+            WorldState reloaded_ws;
+            REQUIRE(reloaded_ws.load_rankings_json(rank_json_file));
+            const auto pts_b = reloaded_ws.points_leaderboard(GameTitle::File1);
+            const auto clr_b = reloaded_ws.clear_time_leaderboard(GameTitle::File1, 1u);
+            REQUIRE(pts_b.size() == 1u && pts_b[0].total_points == 6500u);
+            REQUIRE(clr_b.size() == 1u && clr_b[0].clear_time_frames == 15300u);
+        }
+
+        // 12d. File 2 0-byte-profile credential-check login + 40B cmd 0x49 STAT mask + 272B cmd 0x25 + cmd 0x10 +4 zeroing
+        //      + In-Scenario Callback Suppression (0x14/chat/0x10) + pending_leaves delivery on 0xF7E00001 + Room Retention!
+        {
+            // Test File 2 310B (0x136) 0-byte-profile cmd 0x01 credential check first!
+            dsrv.create_or_update_account("leonf2", "raccoon");
+            dsrv.create_or_update_account("clairef2", "raccoon");
+
+            UdpEndpoint cred_ep;
+            REQUIRE(cred_ep.open(0x7F000001u, 0));
+            std::vector<std::uint8_t> p2c(92u, 0u);
+            std::memcpy(p2c.data(), "leonf2@cei-auth", 15u);
+            write_u32_be(p2c.data() + 0x20u, 0xF7E00001u);
+            write_u32_be(p2c.data() + 0x24u, (0x0000CA19u & 0xFFFEu) | 0x0100u);
+            SnapService::WirePacket rq2c{};
+            rq2c.flags = 0x3000u;
+            rq2c.cmd = 0x2Cu;
+            rq2c.payload = std::move(p2c);
+            const SnapService::WirePacket a2c[1] = {rq2c};
+            REQUIRE(cred_ep.send_to(0x7F000001u, dp.snap_udp_port, SnapService::serialize_datagram(a2c)));
+            const auto rx2d = recv_snap_packets(cred_ep);
+            REQUIRE(rx2d[0].cmd == 0x2Du);
+            std::vector<std::uint8_t> dec2d = rx2d[0].payload;
+            Blowfish("raccoon").decrypt_ecb(dec2d);
+            const std::uint32_t tlen0 = read_u32_be(dec2d.data() + 0x34u);
+
+            // Retail File 2 0B-profile cmd 0x01 (310B = 296B + 14B TLV, init_profile_len = 0, vendor = 100)
+            std::vector<std::uint8_t> p01_zero(310u, 0u);
+            write_u32_be(p01_zero.data() + 0x04u, 0u);
+            write_u32_be(p01_zero.data() + 0x08u, 100u);
+            std::memcpy(p01_zero.data() + 0x10u, "leonf2---------", 15u);
+            write_u32_be(p01_zero.data() + 0x20u, 0x0000CA19u);
+            write_u32_be(p01_zero.data() + 0x24u, tlen0);
+            std::memcpy(p01_zero.data() + 0x28u, dec2d.data() + 0x3Cu, tlen0);
+            SnapService::WirePacket c01z{};
+            c01z.flags = 0x3000u;
+            c01z.cmd = 0x01u;
+            c01z.payload = std::move(p01_zero);
+            const SnapService::WirePacket a01z[1] = {c01z};
+            REQUIRE(cred_ep.send_to(0x7F000001u, dp.snap_udp_port, SnapService::serialize_datagram(a01z)));
+            const auto rx29z = recv_snap_packets(cred_ep);
+            REQUIRE(rx29z[0].cmd == 0x29u);
+            cred_ep.close();
+
+            // Full File 2 SNAP sessions for leonf2, clairef2, and lobby observer ada_f2
+            SnapClientHelper leon_f2, claire_f2, ada_f2;
+            leon_f2.open(dp.snap_udp_port);
+            claire_f2.open(dp.snap_udp_port);
+            ada_f2.open(dp.snap_udp_port);
+            leon_f2.login("leonf2@cei-auth", "raccoon", 0x0000CA19u);
+            claire_f2.login("clairef2@cei-auth", "raccoon", 0x0000CA19u);
+            ada_f2.login("adaf2@cei-auth", "pw", 0x0000CA19u);
+
+            // Search ob2p0101 channel & join
+            std::vector<std::uint8_t> q48 = {0, 0, 0, 1, 1, 0, 0, 0, 'N', 'A', 'M', 'E', 0x41u};
+            q48.resize(q48.size() + 16u, 0u);
+            std::memcpy(q48.data() + q48.size() - 16u, "ob2p0101", 8u);
+            const auto r48 = leon_f2.call_reliable(0x1000u, 0x48u, q48);
+            const std::uint32_t f2_chan_oid = read_u32_be(r48.payload.data() + 12u + 0x20u);
+
+            std::vector<std::uint8_t> jc;
+            append_u32_be(jc, f2_chan_oid);
+            REQUIRE(leon_f2.call_reliable(0x1000u, 0x06u, jc).cmd == 0x28u);
+            REQUIRE(claire_f2.call_reliable(0x1000u, 0x06u, jc).cmd == 0x28u);
+            // leon_f2 (in F2 Area lobby) receives F2 Area cmd 0x06 push for claire_f2!
+            const auto f2_area_join = leon_f2.recv_push();
+            REQUIRE(f2_area_join.cmd == 0x06u && (f2_area_join.flags & 0x1000u) != 0u);
+            REQUIRE(ada_f2.call_reliable(0x1000u, 0x06u, jc).cmd == 0x28u);
+            (void)leon_f2.recv_push();
+            (void)claire_f2.recv_push();
+
+            // Create two rooms in ob2p0101 with distinct STAT masks (Scenario 1 Easy vs Scenario 4 Very Hard)
+            std::vector<std::uint8_t> cr1(44u, 0u);
+            std::memcpy(cr1.data(), "ZOO EASY", 8u);
+            write_u32_be(cr1.data() + 0x10u, 4u);
+            const std::uint32_t stat_s1 = (1u | (0u << 10)) << 1;
+            write_u32_be(cr1.data() + 0x28u, stat_s1);
+            const auto r_cr1 = leon_f2.call_reliable(0x1000u, 0x04u, cr1);
+            const std::uint32_t rm1_oid = read_u32_be(r_cr1.payload.data() + 4u);
+            // Lobby peers claire_f2 & ada_f2 receive live cmd 0x04 room-created push!
+            REQUIRE(claire_f2.recv_push().cmd == 0x04u);
+            REQUIRE(ada_f2.recv_push().cmd == 0x04u);
+
+            std::vector<std::uint8_t> cr2(44u, 0u);
+            std::memcpy(cr2.data(), "RPD VHARD", 9u);
+            write_u32_be(cr2.data() + 0x10u, 4u);
+            const std::uint32_t stat_s4 = (4u | (3u << 10)) << 1;
+            write_u32_be(cr2.data() + 0x28u, stat_s4);
+            const auto r_cr2 = ada_f2.call_reliable(0x1000u, 0x04u, cr2);
+            const std::uint32_t rm2_oid = read_u32_be(r_cr2.payload.data() + 4u);
+            REQUIRE(claire_f2.recv_push().cmd == 0x04u);
+
+            // Test cmd 0x49 (kkSearchRooms) with type-1 STAT (mask, expected) filter -> 40-byte entries!
+            std::vector<std::uint8_t> q49 = {0, 0, 0, 21, 1, 0, 0, 0, 'S', 'T', 'A', 'T', 0x21u};  // ctype=1 (8B mask+expected)
+            append_u32_be(q49, 0x400001FEu);  // mask: not-in-game + scenario bits
+            append_u32_be(q49, stat_s4 & 0x01FEu);
+            const auto r49 = claire_f2.call_reliable(0x1000u, 0x49u, q49);
+            REQUIRE(r49.cmd == 0x49u && r49.payload.size() == 12u + 40u);
+            REQUIRE(read_u32_be(r49.payload.data() + 8u) == 1u);
+            REQUIRE(read_u32_be(r49.payload.data() + 12u + 0x1Cu) == stat_s4);
+            REQUIRE(read_u32_be(r49.payload.data() + 12u + 0x20u) == 4u);
+            REQUIRE(read_u32_be(r49.payload.data() + 12u + 0x24u) == rm2_oid);
+
+            // Test cmd 0x25 (kkSearchUsers) for online leonf2 AND offline "offlinepal" -> 12 + 272 = 284B!
+            std::vector<std::uint8_t> q25_on(24u, 0u);
+            std::memcpy(q25_on.data(), "leonf2", 6u);
+            write_u32_be(q25_on.data() + 16u, 8u);
+            const auto r25_on = claire_f2.call_reliable(0x1000u, 0x25u, q25_on);
+            REQUIRE(r25_on.cmd == 0x25u && r25_on.payload.size() == 12u + 272u);
+            REQUIRE(read_u32_be(r25_on.payload.data() + 12u + 16u) == 1u);          // online = 1
+            REQUIRE(read_u32_be(r25_on.payload.data() + 12u + 20u) == f2_chan_oid); // area_oid
+            REQUIRE(read_u32_be(r25_on.payload.data() + 12u + 24u) == rm1_oid);     // room_oid
+            REQUIRE(read_u32_be(r25_on.payload.data() + 12u + 28u) == 240u);        // profile_len
+
+            std::vector<std::uint8_t> q25_off(24u, 0u);
+            std::memcpy(q25_off.data(), "offlinepal", 10u);
+            write_u32_be(q25_off.data() + 16u, 8u);
+            const auto r25_off = claire_f2.call_reliable(0x1000u, 0x25u, q25_off);
+            REQUIRE(r25_off.cmd == 0x25u && r25_off.payload.size() == 12u + 272u);
+            REQUIRE(read_u32_be(r25_off.payload.data() + 12u + 16u) == 0u);  // offline = 0
+
+            // Claire joins Leon's room rm1_oid
+            std::vector<std::uint8_t> j_rm1(24u, 0u);
+            write_u32_be(j_rm1.data(), rm1_oid);
+            REQUIRE(claire_f2.call_reliable(0u, 0x06u, j_rm1).cmd == 0x28u);
+            REQUIRE(leon_f2.recv_push().cmd == 0x06u);
+
+            // Test cmd 0x10 with non-zero target session ID at +4..+7 -> forwarded reliably with +4..+7 zeroed!
+            std::vector<std::uint8_t> m10(12u, 0u);
+            write_u32_be(m10.data(), leon_f2.user_id);
+            write_u32_be(m10.data() + 4u, 0xDEADBEEFu);
+            m10[8] = 0x42u;
+            SnapService::WirePacket tx10{};
+            tx10.flags = 0x2000u;  // Even if sent unreliable, server forwards with 0x8000 | (flags & 0x1400)
+            tx10.cmd = 0x10u;
+            tx10.session_id = claire_f2.session_id;
+            tx10.seq = claire_f2.unrel_seq++;
+            tx10.payload = m10;
+            const SnapService::WirePacket a10[1] = {tx10};
+            REQUIRE(claire_f2.udp.send_to(claire_f2.srv_ip, claire_f2.srv_port, SnapService::serialize_datagram(a10)));
+            const auto rx10 = leon_f2.recv_push();
+            REQUIRE(rx10.cmd == 0x10u && (rx10.flags & 0x8000u) != 0u);
+            REQUIRE(read_u32_be(rx10.payload.data() + 4u) == 0u && rx10.payload[8] == 0x42u);
+
+            // Launch scenario (cmd 0x0D [1]) -> both leon_f2 and claire_f2 are now in_game == true!
+            const std::uint8_t p_go[4] = {0, 0, 0, 1};
+            REQUIRE(leon_f2.call_reliable(0u, 0x0Du, p_go).cmd == 0x28u);
+            REQUIRE(claire_f2.recv_push().cmd == 0x0Cu);
+
+            // While leon_f2 is in_game: send cmd 0x14 ping probe, lobby chat, and claire_f2 room leave (cmd 0x07)!
+            SnapService::WirePacket ping14{};
+            ping14.flags = 0x2000u;
+            ping14.cmd = 0x14u;
+            ping14.session_id = leon_f2.session_id;
+            ping14.seq = leon_f2.unrel_seq++;
+            ping14.payload = {1, 2, 3, 4};
+            const SnapService::WirePacket ap14[1] = {ping14};
+            REQUIRE(leon_f2.udp.send_to(leon_f2.srv_ip, leon_f2.srv_port, SnapService::serialize_datagram(ap14)));
+
+            REQUIRE(claire_f2.call_reliable(0u, 0x07u, {}).cmd == 0x28u);
+
+            // Verify NO cmd 0x14 echo and NO cmd 0x07 leave callback leaked to leon_f2 while GAME.BIN is active!
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            bool leaked_callback = false;
+            while (auto dg = leon_f2.udp.receive()) {
+                if (auto pkts = SnapService::parse_datagram(dg->data)) {
+                    for (const auto& p : *pkts) {
+                        if (p.cmd != 0x00u) leaked_callback = true;
+                    }
+                }
+            }
+            REQUIRE(!leaked_callback);
+
+            // Now leon_f2 returns to NETWK.BIN lobby via cmd 0x0D [0xF7E00001]:
+            //  1. Must STAY in rm1_oid (File 2 post-scenario room retention!),
+            //  2. Must receive queued pending_leaves cmd 0x07 for claire_f2!
+            const std::uint8_t p_ret[4] = {0xF7, 0xE0, 0x00, 0x01};
+            REQUIRE(leon_f2.call_reliable(0u, 0x0Du, p_ret).cmd == 0x28u);
+            const auto deferred_leave = leon_f2.recv_push();
+            REQUIRE(deferred_leave.cmd == 0x07u && deferred_leave.session_id == claire_f2.user_id);
+            REQUIRE(read_u32_be(deferred_leave.payload.data()) == claire_f2.user_id);
+
+            // Verify cmd 0x0A with room_oid == 0 resolves to leon_f2's retained room rm1_oid!
+            const std::uint8_t q0a_zero[4] = {0, 0, 0, 0};
+            const auto r0a = leon_f2.call_reliable(0u, 0x0Au, q0a_zero);
+            REQUIRE(r0a.cmd == 0x0Au && read_u32_be(r0a.payload.data()) == rm1_oid);
+            REQUIRE(read_u32_be(r0a.payload.data() + 4u) == 1u);
+
+            // 12e. Verify 896-byte (876B payload) kkClient UDP datagram cap on 28-room cmd 0x0B pagination (24 + 4)!
+            REQUIRE(ada_f2.call_reliable(0u, 0x07u, {}).cmd == 0x28u);  // ada leaves rm2 -> destroys rm2
+            std::vector<SnapClientHelper> extra_hosts(26);
+            for (std::size_t i = 0; i < extra_hosts.size(); ++i) {
+                extra_hosts[i].open(dp.snap_udp_port);
+                extra_hosts[i].login("rh" + std::to_string(i) + "@cei-auth", "pw", 0x0000CA19u);
+                REQUIRE(extra_hosts[i].call_reliable(0x1000u, 0x06u, jc).cmd == 0x28u);
+                std::vector<std::uint8_t> cr_i(44u, 0u);
+                const std::string rname = "RM_" + std::to_string(i);
+                std::memcpy(cr_i.data(), rname.data(), rname.size());
+                write_u32_be(cr_i.data() + 0x10u, 4u);
+                REQUIRE(extra_hosts[i].call_reliable(0x1000u, 0x04u, cr_i).cmd == 0x28u);
+            }
+            // Drain any lobby broadcasts on claire_f2 before issuing cmd 0x0B
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            while (auto dg = claire_f2.udp.receive()) {
+                if (auto pkts = SnapService::parse_datagram(dg->data)) {
+                    for (const auto& rp : *pkts) {
+                        if ((rp.flags & 0x8000u) != 0u) {
+                            claire_f2.send_ack(rp.seq);
+                            claire_f2.last_srv_seq = rp.seq;
+                            claire_f2.has_srv_seq = true;
+                        }
+                    }
+                }
+            }
+
+            // Total rooms in ob2p0101 = 1 (rm1) + 26 = 27 rooms -> Page 1 MUST be 24 rows (876B payload = 896B datagram!) + Page 2 = 3 rows!
+            std::vector<std::uint8_t> q0b;
+            append_u32_be(q0b, f2_chan_oid);
+            const auto pg1 = claire_f2.call_reliable(0x1000u, 0x0Bu, q0b);
+            const auto pg2 = claire_f2.recv_push();
+            REQUIRE(pg1.cmd == 0x0Bu && pg1.corr_id == 1u);
+            REQUIRE(pg1.payload.size() == 12u + 24u * 36u && pg1.payload.size() == 876u);
+            const SnapService::WirePacket pg1_arr[1] = {pg1};
+            REQUIRE(SnapService::serialize_datagram(pg1_arr).size() == 896u);
+            REQUIRE(pg2.cmd == 0x0Bu && pg2.corr_id == 0u);
+            REQUIRE(read_u32_be(pg2.payload.data() + 4u) == 27u && read_u32_be(pg2.payload.data() + 8u) == 3u);
+        }
+
+        dsrv.stop();
+        std::remove(rank_json_file.c_str());
     }
 }
 

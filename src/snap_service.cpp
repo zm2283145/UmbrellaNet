@@ -63,6 +63,44 @@ void append_room_or_chan_entry36(std::vector<std::uint8_t>& out,
     append_u32_be(out, oid);
 }
 
+// Verified at SLUS_207.65 0x001DE25C / 0x0058AC48 & SLUS_209.84 0x005A17D0..0x005A188C:
+// cmd 0x49 (kkSearchRooms) uses 40-byte entries: [name16, 0, cur_users, flags, room_stat, max_players, room_oid].
+void append_room_search_entry40(std::vector<std::uint8_t>& out,
+                                std::string_view name16,
+                                std::uint32_t cur,
+                                std::uint32_t flags,
+                                std::uint32_t stat,
+                                std::uint32_t max_u,
+                                std::uint32_t oid) {
+    const std::size_t base = out.size();
+    out.resize(base + 16u, 0u);
+    std::memcpy(out.data() + base, name16.data(), std::min<std::size_t>(15u, name16.size()));
+    append_u32_be(out, 0u);
+    append_u32_be(out, cur);
+    append_u32_be(out, flags);
+    append_u32_be(out, stat);
+    append_u32_be(out, max_u);
+    append_u32_be(out, oid);
+}
+
+// Verified at SLUS_207.65 0x001DE60C..0x001DE6A8 & SLUS_209.84 0x00164528:
+// cmd 0x25 (kkSearchUsers) uses 272-byte entries: [name16, online, area_oid, room_oid, 240, profile[240]].
+void append_user_search_entry272(std::vector<std::uint8_t>& out,
+                                 std::string_view name16,
+                                 std::uint32_t online_state,
+                                 std::uint32_t area_oid,
+                                 std::uint32_t room_oid,
+                                 const std::array<std::uint8_t, 240>& profile) {
+    const std::size_t base = out.size();
+    out.resize(base + 16u, 0u);
+    std::memcpy(out.data() + base, name16.data(), std::min<std::size_t>(15u, name16.size()));
+    append_u32_be(out, online_state);
+    append_u32_be(out, area_oid);
+    append_u32_be(out, room_oid);
+    append_u32_be(out, 0xF0u);
+    out.insert(out.end(), profile.begin(), profile.end());
+}
+
 void append_member_entry264(std::vector<std::uint8_t>& out, const RoomMember& m) {
     const std::size_t base = out.size();
     out.resize(base + 16u, 0u);
@@ -128,9 +166,11 @@ std::vector<std::uint8_t> SnapService::serialize_datagram(std::span<const WirePa
     std::vector<std::uint8_t> out;
     if (pkts.empty()) return out;
 
+    // Verified at SLUS_207.65 0x001DCC4C & SLUS_209.84 0x00162AF4..0x00162B10:
+    // kkClient clamps UDP recvfrom buffers to 896 (0x380) bytes -> 876B max payload (896 - 16B hdr - 4B trailer).
     for (std::size_t i = 0; i < pkts.size(); ++i) {
         const WirePacket& p = pkts[i];
-        const std::size_t pay_len = std::min<std::size_t>(p.payload.size(), 1007u);
+        const std::size_t pay_len = std::min<std::size_t>(p.payload.size(), 876u);
         const std::uint16_t pkt_len = static_cast<std::uint16_t>(16u + pay_len);
         std::uint16_t flags = static_cast<std::uint16_t>(p.flags & ~kFlagMorePkts);
         if (i + 1u < pkts.size()) flags |= kFlagMorePkts;
@@ -156,7 +196,8 @@ void SnapService::poll() {
         handle_datagram(dg->peer_ip, dg->peer_port, dg->data);
     }
 
-    // Retransmit unacknowledged reliable packets (every 1500ms, max 4 retries) & evict dead idle sessions (> 180s)
+    // Retransmit ONLY the oldest unacknowledged reliable packet (tx_window.front()) per session so out-of-order
+    // resends behind a sequence gap can never double-seat room members, and evict dead idle sessions (> 180s).
     const std::uint64_t now = steady_millis();
     std::vector<std::uint32_t> expired_sids;
     for (auto& [sid, sess] : sessions_) {
@@ -164,43 +205,51 @@ void SnapService::poll() {
             expired_sids.push_back(sid);
             continue;
         }
-        for (auto it = sess.tx_window.begin(); it != sess.tx_window.end();) {
-            if (now - it->last_sent_ms >= 1500u) {
-                if (it->retries >= 4) {
-                    it = sess.tx_window.erase(it);
-                    continue;
-                }
-                ++it->retries;
-                it->last_sent_ms = now;
-                const WirePacket one[1] = {it->pkt};
-                udp_.send_to(sess.peer_ip, sess.peer_port, serialize_datagram(one));
+        while (!sess.tx_window.empty()) {
+            RetransmitEntry& front = sess.tx_window.front();
+            if (now - front.last_sent_ms < 1500u) break;
+            if (front.retries >= 4) {
+                sess.tx_window.erase(sess.tx_window.begin());
+                continue;
             }
-            ++it;
+            ++front.retries;
+            front.last_sent_ms = now;
+            const WirePacket one[1] = {front.pkt};
+            udp_.send_to(sess.peer_ip, sess.peer_port, serialize_datagram(one));
+            break;
         }
     }
     for (std::uint32_t sid : expired_sids) {
         auto it = sessions_.find(sid);
         if (it == sessions_.end()) continue;
         const std::uint32_t dead_uid = it->second.user_id;
+        const std::uint32_t dead_ch = it->second.current_channel_oid;
         const std::uint32_t dead_rm = it->second.current_room_oid;
+        const GameTitle dead_game = it->second.game;
         sessions_.erase(it);
         if (dead_rm != 0) {
             std::vector<std::uint32_t> notify_uids;
+            std::uint32_t rm_chan = dead_ch;
             if (const GameRoom* rm = world_.find_room_by_oid(dead_rm)) {
+                rm_chan = rm->channel_oid;
                 for (const auto& m : rm->members) {
                     if (m.user_id != dead_uid && m.transport == TransportKind::SnapUdp) {
                         notify_uids.push_back(m.user_id);
                     }
                 }
             }
-            world_.leave_room(dead_rm, dead_uid);
-            std::vector<std::uint8_t> left4;
-            append_u32_be(left4, dead_uid);
+            const bool destroyed = world_.leave_room(dead_rm, dead_uid);
             for (std::uint32_t uid : notify_uids) {
                 if (SnapSession* ps = find_session_by_user(uid)) {
-                    send_reliable(*ps, 0u, 0u, 0x07u, dead_uid, left4);
+                    deliver_or_queue_room_leave(*ps, dead_uid);
                 }
             }
+            if (destroyed && rm_chan != 0) {
+                broadcast_lobby_room_destroyed(rm_chan, dead_uid, dead_rm);
+            }
+        }
+        if (dead_game == GameTitle::File2 && dead_ch != 0) {
+            broadcast_f2_area_member_event(dead_ch, dead_uid, false);
         }
     }
 }
@@ -259,30 +308,40 @@ bool SnapService::kick_user(std::uint32_t user_id) {
     SnapSession* s = find_session_by_user(user_id);
     if (!s) return false;
     const std::uint32_t sid = s->session_id;
+    const std::uint32_t old_ch = s->current_channel_oid;
     const std::uint32_t old_rm = s->current_room_oid;
+    const GameTitle old_game = s->game;
 
     // Notify SNAP client of session logout/termination (cmd 0x02 async push) before erasing
-    const std::uint32_t ex[1] = {0u};
-    send_async_reply(*s, kFlagChanScope, 0u, 0x02u, ex);
+    if (!s->in_game) {
+        const std::uint32_t ex[1] = {0u};
+        send_async_reply(*s, kFlagChanScope, 0u, 0x02u, ex);
+    }
     sessions_.erase(sid);
 
     if (old_rm != 0) {
         std::vector<std::uint32_t> notify_uids;
+        std::uint32_t rm_chan = old_ch;
         if (const GameRoom* rm = world_.find_room_by_oid(old_rm)) {
+            rm_chan = rm->channel_oid;
             for (const auto& m : rm->members) {
                 if (m.user_id != user_id && m.transport == TransportKind::SnapUdp) {
                     notify_uids.push_back(m.user_id);
                 }
             }
         }
-        world_.leave_room(old_rm, user_id);
-        std::vector<std::uint8_t> left4;
-        append_u32_be(left4, user_id);
+        const bool destroyed = world_.leave_room(old_rm, user_id);
         for (std::uint32_t uid : notify_uids) {
             if (SnapSession* ps = find_session_by_user(uid)) {
-                send_reliable(*ps, 0u, 0u, 0x07u, user_id, left4);
+                deliver_or_queue_room_leave(*ps, user_id);
             }
         }
+        if (destroyed && rm_chan != 0) {
+            broadcast_lobby_room_destroyed(rm_chan, user_id, old_rm);
+        }
+    }
+    if (old_game == GameTitle::File2 && old_ch != 0) {
+        broadcast_f2_area_member_event(old_ch, user_id, false);
     }
     return true;
 }
@@ -293,9 +352,90 @@ void SnapService::on_room_force_closed(std::uint32_t room_oid) {
     append_u32_be(push_destroy, room_oid);
     for (auto& [sid, s] : sessions_) {
         if (s.current_room_oid == room_oid) {
+            const bool was_in_game = s.in_game;
             s.current_room_oid = 0;
             s.in_game = false;
-            send_reliable(s, 0u, 0u, 0x05u, s.user_id, push_destroy);
+            s.pending_leaves.clear();
+            if (!was_in_game) {
+                send_reliable(s, 0u, 0u, 0x05u, s.user_id, push_destroy);
+            }
+        }
+    }
+}
+
+void SnapService::deliver_or_queue_room_leave(SnapSession& peer_sess, std::uint32_t departed_uid) {
+    if (peer_sess.in_game) {
+        if (std::find(peer_sess.pending_leaves.begin(), peer_sess.pending_leaves.end(), departed_uid) ==
+            peer_sess.pending_leaves.end()) {
+            peer_sess.pending_leaves.push_back(departed_uid);
+        }
+        return;
+    }
+    std::vector<std::uint8_t> left4;
+    append_u32_be(left4, departed_uid);
+    send_reliable(peer_sess, 0u, 0u, 0x07u, departed_uid, left4);
+}
+
+void SnapService::broadcast_lobby_room_created(std::uint32_t channel_oid,
+                                               std::uint32_t actor_uid,
+                                               const GameRoom& room) {
+    if (channel_oid == 0) return;
+    std::vector<std::uint8_t> entry36;
+    append_room_or_chan_entry36(entry36,
+                                room.name,
+                                static_cast<std::uint32_t>(room.members.size()),
+                                room.flags,
+                                room.room_stat,
+                                room.max_players,
+                                room.room_oid);
+    for (auto& [sid, peer] : sessions_) {
+        if (peer.user_id == actor_uid) continue;
+        if (peer.current_channel_oid == channel_oid && peer.current_room_oid == 0 && !peer.in_game) {
+            send_reliable(peer, kFlagChanScope, 0u, 0x04u, actor_uid, entry36);
+        }
+    }
+}
+
+void SnapService::broadcast_lobby_room_destroyed(std::uint32_t channel_oid,
+                                                 std::uint32_t actor_uid,
+                                                 std::uint32_t room_oid) {
+    if (channel_oid == 0 || room_oid == 0) return;
+    std::vector<std::uint8_t> body4;
+    append_u32_be(body4, room_oid);
+    for (auto& [sid, peer] : sessions_) {
+        if (peer.user_id == actor_uid) continue;
+        if (peer.current_channel_oid == channel_oid && peer.current_room_oid == 0 && !peer.in_game) {
+            send_reliable(peer, kFlagChanScope, 0u, 0x05u, actor_uid, body4);
+        }
+    }
+}
+
+void SnapService::broadcast_f2_area_member_event(std::uint32_t channel_oid,
+                                                 std::uint32_t actor_uid,
+                                                 bool joined) {
+    const AreaChannel* ch = world_.find_channel_by_oid(channel_oid);
+    if (!ch || ch->game != GameTitle::File2 || ch->plaza_id == 0) return;
+
+    std::vector<std::uint8_t> payload;
+    if (joined) {
+        RoomMember m;
+        m.user_id = actor_uid;
+        if (const SnapSession* actor = find_session_by_user(actor_uid)) {
+            m.handle_16 = actor->handle_16;
+        }
+        if (const AccountRecord* acc = world_.find_account_by_id(actor_uid)) {
+            if (m.handle_16.empty()) m.handle_16 = acc->username;
+            m.profile = acc->profile;
+        }
+        append_member_entry264(payload, m);
+    } else {
+        append_u32_be(payload, actor_uid);
+    }
+
+    for (auto& [sid, peer] : sessions_) {
+        if (peer.user_id == actor_uid) continue;
+        if (peer.current_channel_oid == channel_oid && peer.current_room_oid == 0 && !peer.in_game) {
+            send_reliable(peer, kFlagChanScope, 0u, joined ? 0x06u : 0x07u, actor_uid, payload);
         }
     }
 }
@@ -690,37 +830,43 @@ void SnapService::send_auth_ticket(std::uint32_t peer_ip,
 }
 
 void SnapService::handle_ticket_login(std::uint32_t peer_ip, std::uint16_t peer_port, const WirePacket& pkt) {
-    // Support 550B (0x226) retail PS2 Outbreak cmd 0x01 layout as well as synthetic test layouts.
+    // Support 550B (0x226, 240B profile) & File 2 310B (0x136, 0B profile credential-check) retail PS2 cmd 0x01
+    // layouts, as well as synthetic test layouts.
     std::string ticket_str;
     std::string handle_16;
     std::array<std::uint8_t, 240> init_profile{};
     bool has_init_profile = false;
 
-    if (pkt.payload.size() >= 0x218u && read_u32_be(pkt.payload.data() + 4u) == 240u) {
-        // Retail PS2 Outbreak (SLUS_207.65 kkLogin 0x001E0DF0..0x001E0F70 + kkRecvAuthTicket 0x001DEF94..0x001DF014,
-        // 550B = 0x226 total):
+    const std::uint32_t retail_prof_len = (pkt.payload.size() >= 0x10u) ? read_u32_be(pkt.payload.data() + 4u) : 0xFFFFFFFFu;
+    const std::uint32_t retail_vendor = (pkt.payload.size() >= 0x10u) ? read_u32_be(pkt.payload.data() + 8u) : 0u;
+    if (pkt.payload.size() >= 0x128u &&
+        ((retail_prof_len == 240u && pkt.payload.size() >= 0x218u) ||
+         (retail_prof_len == 0u && retail_vendor == 100u))) {
+        // Retail PS2 Outbreak (SLUS_207.65 / SLUS_209.84 kkLogin 0x001E0DF0..0x001E0F70 + kkSendAuthTicket 0x001DC400):
         //   +0x00..+0x03: u32 host
-        //   +0x04..+0x07: u32_be init_profile_len (240)
+        //   +0x04..+0x07: u32_be init_profile_len (240 in lobby login, 0 in File 2 credential check)
         //   +0x08..+0x0B: u32_be vendor (100)
         //   +0x0C..+0x0D: u16_be port
         //   +0x0E..+0x0F: u16_be subvendor
         //   +0x10..+0x1F: char handle_16[16]
-        //   +0x20..+0x23: u32_be sku_word (e.g. 0x0000CAE0)
+        //   +0x20..+0x23: u32_be sku_word
         //   +0x24..+0x27: u32_be ticket_len
         //   +0x28..+0x127: u8 ticket[256]
-        //   +0x128..+0x217: u8 init_profile[240]
-        //   +0x218..+0x225: 14B TLV ("RM", "CL")
+        //   +0x128..+0x217: u8 init_profile[240] (present when init_profile_len == 240)
+        //   +0x128+len..+13: 14B TLV ("RM", "CL")
         handle_16 = strip_snap_handle_dashes(read_fixed_cstr(pkt.payload.data() + 0x10u, 16u));
         const std::uint32_t raw_tlen = read_u32_be(pkt.payload.data() + 0x24u);
         if (raw_tlen > 0u && raw_tlen <= 256u) {
             ticket_str.assign(reinterpret_cast<const char*>(pkt.payload.data() + 0x28u), raw_tlen);
         }
-        std::memcpy(init_profile.data(), pkt.payload.data() + 0x128u, 240u);
-        has_init_profile = true;
+        if (retail_prof_len == 240u && pkt.payload.size() >= 0x218u) {
+            std::memcpy(init_profile.data(), pkt.payload.data() + 0x128u, 240u);
+            has_init_profile = true;
+        }
 
         if (log_ && opts_.verbose_wire_log) {
-            log_("[snap] cmd=0x01 550B handle=" + handle_16 + " tlen=" + std::to_string(raw_tlen) +
-                 " ticket=" + ticket_str);
+            log_("[snap] cmd=0x01 retail prof_len=" + std::to_string(retail_prof_len) +
+                 " handle=" + handle_16 + " tlen=" + std::to_string(raw_tlen) + " ticket=" + ticket_str);
         }
         if (ticket_str.empty() || pending_tickets_.find(ticket_str) == pending_tickets_.end()) {
             const std::string_view full(reinterpret_cast<const char*>(pkt.payload.data()), pkt.payload.size());
@@ -794,8 +940,30 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
     switch (cmd) {
     case 0x02u: {  // Logout
         if (sess.current_room_oid != 0) {
-            world_.leave_room(sess.current_room_oid, sess.user_id);
+            const std::uint32_t old_rm = sess.current_room_oid;
+            std::uint32_t rm_chan = sess.current_channel_oid;
+            std::vector<std::uint32_t> notify_uids;
+            if (const GameRoom* rm = world_.find_room_by_oid(old_rm)) {
+                rm_chan = rm->channel_oid;
+                for (const auto& m : rm->members) {
+                    if (m.user_id != sess.user_id && m.transport == TransportKind::SnapUdp) {
+                        notify_uids.push_back(m.user_id);
+                    }
+                }
+            }
+            const bool destroyed = world_.leave_room(old_rm, sess.user_id);
             sess.current_room_oid = 0;
+            for (std::uint32_t uid : notify_uids) {
+                if (SnapSession* ps = find_session_by_user(uid)) {
+                    deliver_or_queue_room_leave(*ps, sess.user_id);
+                }
+            }
+            if (destroyed && rm_chan != 0) {
+                broadcast_lobby_room_destroyed(rm_chan, sess.user_id, old_rm);
+            }
+        }
+        if (sess.game == GameTitle::File2 && sess.current_channel_oid != 0) {
+            broadcast_f2_area_member_event(sess.current_channel_oid, sess.user_id, false);
         }
         const std::uint32_t ex[1] = {0u};
         send_async_reply(sess, 0u, pkt.corr_id, 0x01u, ex);
@@ -803,8 +971,10 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
         return;
     }
 
-    case 0x14u: {  // RTT Ping Probe -> Echo verbatim with flags = 0x2000 & corr_id
-        send_unreliable(sess, 0u, pkt.corr_id, 0x14u, sess.session_id, pkt.payload);
+    case 0x14u: {  // RTT Ping Probe -> Suppress echo while GAME.BIN overwrites NETWK.BIN callback slot 40!
+        if (!sess.in_game) {
+            send_unreliable(sess, 0u, pkt.corr_id, 0x14u, sess.session_id, pkt.payload);
+        }
         return;
     }
 
@@ -842,8 +1012,8 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
         return;
     }
 
-    case 0x48u:    // Search SNAP Channels by Filter -> direct cmd = 0x48
-    case 0x49u: {  // Search SNAP Rooms by Filter -> direct cmd = 0x49
+    case 0x48u:    // Search SNAP Channels by Filter -> direct cmd = 0x48 (36B entries, <= 24/page)
+    case 0x49u: {  // Search SNAP Rooms by Filter -> direct cmd = 0x49 (40B entries, <= 21 rows, STAT bitmask)
         std::uint32_t max_results = 64u;
         std::uint8_t crit_count = 0u;
         if (pkt.payload.size() >= 8u) {
@@ -853,6 +1023,7 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
 
         std::optional<std::uint32_t> target_oid;
         std::optional<std::uint32_t> parent_loid;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> stat_masks;  // (mask, expected)
         std::string exact_name;
         std::string min_name;
         std::string max_name;
@@ -865,9 +1036,15 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
             if (ctype == 0u && off + 9u <= pkt.payload.size()) {
                 const std::uint32_t v = read_u32_be(pkt.payload.data() + off + 5u);
                 if (tag == kFourccOid) target_oid = v;
-                if (tag == kFourccLoid) parent_loid = v;
+                else if (tag == kFourccLoid) parent_loid = v;
+                else if (tag == kFourccStat) stat_masks.emplace_back(0xFFFFFFFFu, v);
                 off += 9u;
             } else if (ctype == 1u && off + 13u <= pkt.payload.size()) {
+                if (tag == kFourccStat) {
+                    const std::uint32_t mask = read_u32_be(pkt.payload.data() + off + 5u);
+                    const std::uint32_t expected = read_u32_be(pkt.payload.data() + off + 9u);
+                    stat_masks.emplace_back(mask, expected);
+                }
                 off += 13u;
             } else if (ctype == 2u && off + 21u <= pkt.payload.size()) {
                 const std::string s = read_fixed_cstr(pkt.payload.data() + off + 5u, 16u);
@@ -884,54 +1061,73 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
         }
 
         if (cmd == 0x48u) {
-            std::vector< std::uint8_t > out;
             const auto chans = world_.search_snap_channels(sess.game, target_oid, exact_name, min_name, max_name);
-            const std::size_t cnt = std::min<std::size_t>(std::min<std::size_t>(chans.size(), max_results), 25u);
-            append_u32_be(out, 0u);
-            append_u32_be(out, static_cast<std::uint32_t>(chans.size()));
-            append_u32_be(out, static_cast<std::uint32_t>(cnt));
-            for (std::size_t i = 0; i < cnt; ++i) {
-                const AreaChannel& ch = *chans[i];
-                const std::uint32_t users_in_chan = channel_population(ch);
-                append_room_or_chan_entry36(out, ch.snap_name, users_in_chan, 0u, 0u, ch.max_users, ch.channel_oid);
-            }
-            send_reliable(sess, kFlagChanScope, 0u, 0x48u, sess.session_id, out);
-        } else {
-            std::vector<const GameRoom*> rooms;
-            if (target_oid) {
-                if (const GameRoom* r = world_.find_room_by_oid(*target_oid)) rooms.push_back(r);
-            } else {
-                const std::uint32_t chan = parent_loid.value_or(sess.current_channel_oid);
-                rooms = world_.list_rooms_in_channel(chan, false);
-            }
-            const std::size_t total = std::min<std::size_t>(rooms.size(), max_results);
+            const std::size_t total = std::min<std::size_t>(chans.size(), max_results);
             if (total == 0u) {
                 std::vector<std::uint8_t> out;
                 append_u32_be(out, 0u);
                 append_u32_be(out, 0u);
                 append_u32_be(out, 0u);
-                send_reliable(sess, kFlagChanScope, 0u, 0x49u, sess.session_id, out);
+                send_reliable(sess, kFlagChanScope, 0u, 0x48u, sess.session_id, out);
             } else {
-                for (std::size_t start = 0; start < total; start += 25u) {
-                    const std::size_t cnt = std::min<std::size_t>(25u, total - start);
+                // 12B list hdr + 24 * 36B = 876B (exact 896B kkClient UDP datagram cap!)
+                for (std::size_t start = 0; start < total; start += 24u) {
+                    const std::size_t cnt = std::min<std::size_t>(24u, total - start);
                     const bool more_pages = (start + cnt < total);
                     std::vector<std::uint8_t> out;
                     append_u32_be(out, 0u);
                     append_u32_be(out, static_cast<std::uint32_t>(total));
                     append_u32_be(out, static_cast<std::uint32_t>(cnt));
                     for (std::size_t i = 0; i < cnt; ++i) {
-                        const GameRoom& r = *rooms[start + i];
-                        append_room_or_chan_entry36(out,
-                                                    r.name,
-                                                    static_cast<std::uint32_t>(r.members.size()),
-                                                    r.flags,
-                                                    r.room_stat,
-                                                    r.max_players,
-                                                    r.room_oid);
+                        const AreaChannel& ch = *chans[start + i];
+                        const std::uint32_t users_in_chan = channel_population(ch);
+                        append_room_or_chan_entry36(out, ch.snap_name, users_in_chan, 0u, 0u, ch.max_users, ch.channel_oid);
                     }
-                    send_reliable(sess, kFlagChanScope, more_pages ? 1u : 0u, 0x49u, sess.session_id, out);
+                    send_reliable(sess, kFlagChanScope, more_pages ? 1u : 0u, 0x48u, sess.session_id, out);
                 }
             }
+        } else {
+            std::vector<const GameRoom*> cand_rooms;
+            if (target_oid) {
+                if (const GameRoom* r = world_.find_room_by_oid(*target_oid)) cand_rooms.push_back(r);
+            } else {
+                const std::uint32_t chan = parent_loid.value_or(sess.current_channel_oid);
+                cand_rooms = world_.list_rooms_in_channel(chan, false);
+            }
+
+            std::vector<const GameRoom*> rooms;
+            for (const GameRoom* r : cand_rooms) {
+                if (!exact_name.empty() && r->name != exact_name) continue;
+                if (!min_name.empty() && r->name < min_name) continue;
+                if (!max_name.empty() && r->name > max_name) continue;
+                bool stat_ok = true;
+                for (const auto& [mask, expected] : stat_masks) {
+                    if ((r->room_stat & mask) != expected) {
+                        stat_ok = false;
+                        break;
+                    }
+                }
+                if (!stat_ok) continue;
+                rooms.push_back(r);
+            }
+
+            // cmd 0x49 uses 40-byte entries, unpaged, capped at <= 21 rows (12 + 21 * 40 = 852B <= 876B!)
+            const std::size_t cnt = std::min<std::size_t>(std::min<std::size_t>(rooms.size(), max_results), 21u);
+            std::vector<std::uint8_t> out;
+            append_u32_be(out, 0u);
+            append_u32_be(out, static_cast<std::uint32_t>(cnt));
+            append_u32_be(out, static_cast<std::uint32_t>(cnt));
+            for (std::size_t i = 0; i < cnt; ++i) {
+                const GameRoom& r = *rooms[i];
+                append_room_search_entry40(out,
+                                           r.name,
+                                           static_cast<std::uint32_t>(r.members.size()),
+                                           r.flags,
+                                           r.room_stat,
+                                           r.max_players,
+                                           r.room_oid);
+            }
+            send_reliable(sess, kFlagChanScope, 0u, 0x49u, sess.session_id, out);
         }
         return;
     }
@@ -947,32 +1143,43 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
                 send_async_error(sess, kFlagChanScope, pkt.corr_id, 0x06u, 1u);
                 return;
             }
+            const std::uint32_t prev_ch = sess.current_channel_oid;
             // Clean up any stale room membership if the client backed out to Area/Server Select without cmd 0x07 Rm.
             if (sess.current_room_oid != 0) {
                 const std::uint32_t stale_rm = sess.current_room_oid;
+                std::uint32_t rm_chan = prev_ch;
                 sess.current_room_oid = 0;
                 sess.in_game = false;
+                sess.pending_leaves.clear();
                 std::vector<std::uint32_t> notify_uids;
                 if (const GameRoom* rm = world_.find_room_by_oid(stale_rm)) {
+                    rm_chan = rm->channel_oid;
                     for (const auto& m : rm->members) {
                         if (m.user_id != sess.user_id && m.transport == TransportKind::SnapUdp) {
                             notify_uids.push_back(m.user_id);
                         }
                     }
                 }
-                world_.leave_room(stale_rm, sess.user_id);
-                std::vector<std::uint8_t> left4;
-                append_u32_be(left4, sess.user_id);
+                const bool destroyed = world_.leave_room(stale_rm, sess.user_id);
                 for (std::uint32_t uid : notify_uids) {
                     if (SnapSession* ps = find_session_by_user(uid)) {
-                        send_reliable(*ps, 0u, 0u, 0x07u, sess.user_id, left4);
+                        deliver_or_queue_room_leave(*ps, sess.user_id);
                     }
                 }
+                if (destroyed && rm_chan != 0) {
+                    broadcast_lobby_room_destroyed(rm_chan, sess.user_id, stale_rm);
+                }
+            }
+            if (prev_ch != 0 && prev_ch != target_oid && sess.game == GameTitle::File2) {
+                broadcast_f2_area_member_event(prev_ch, sess.user_id, false);
             }
             sess.current_channel_oid = target_oid;
             const std::uint32_t cur_users = channel_population(*ch);
             const std::uint32_t ex[4] = {target_oid, cur_users, ch->max_users, 0u};
             send_async_reply(sess, kFlagChanScope, pkt.corr_id, 0x06u, ex);
+            if (prev_ch != target_oid && sess.game == GameTitle::File2 && ch->plaza_id > 0) {
+                broadcast_f2_area_member_event(target_oid, sess.user_id, true);
+            }
             return;
         }
 
@@ -1008,13 +1215,13 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
         };
         send_async_reply(sess, 0u, pkt.corr_id, 0x06u, ex);
 
-        // Notify existing SNAP peers in room via cmd 0x06 Push (264B, hdr.session_id = joiner.user_id)
+        // Notify existing non-in_game SNAP peers in room via cmd 0x06 Push (264B, hdr.session_id = joiner.user_id)
         if (rm) {
             std::vector<std::uint8_t> push264;
             append_member_entry264(push264, joiner);
             for (const auto& m : rm->members) {
                 if (m.user_id != sess.user_id && m.transport == TransportKind::SnapUdp) {
-                    if (SnapSession* peer_sess = find_session_by_user(m.user_id)) {
+                    if (SnapSession* peer_sess = find_session_by_user(m.user_id); peer_sess && !peer_sess->in_game) {
                         send_reliable(*peer_sess, 0u, 0u, 0x06u, sess.user_id, push264);
                     }
                 }
@@ -1030,28 +1237,34 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
             sess.current_channel_oid = 0;
             const std::uint32_t ex[1] = {old_ch};
             send_async_reply(sess, kFlagChanScope, pkt.corr_id, 0x07u, ex);
+            if (old_ch != 0 && sess.game == GameTitle::File2) {
+                broadcast_f2_area_member_event(old_ch, sess.user_id, false);
+            }
             return;
         }
         const std::uint32_t old_rm = sess.current_room_oid;
         sess.current_room_oid = 0;
         sess.in_game = false;
+        sess.pending_leaves.clear();
         if (old_rm != 0) {
             std::vector<std::uint32_t> notify_uids;
+            std::uint32_t rm_chan = sess.current_channel_oid;
             if (const GameRoom* rm = world_.find_room_by_oid(old_rm)) {
+                rm_chan = rm->channel_oid;
                 for (const auto& m : rm->members) {
                     if (m.user_id != sess.user_id && m.transport == TransportKind::SnapUdp) {
                         notify_uids.push_back(m.user_id);
                     }
                 }
             }
-            world_.leave_room(old_rm, sess.user_id);
-
-            std::vector<std::uint8_t> left4;
-            append_u32_be(left4, sess.user_id);
+            const bool destroyed = world_.leave_room(old_rm, sess.user_id);
             for (std::uint32_t uid : notify_uids) {
                 if (SnapSession* ps = find_session_by_user(uid)) {
-                    send_reliable(*ps, 0u, 0u, 0x07u, sess.user_id, left4);
+                    deliver_or_queue_room_leave(*ps, sess.user_id);
                 }
+            }
+            if (destroyed && rm_chan != 0) {
+                broadcast_lobby_room_destroyed(rm_chan, sess.user_id, old_rm);
             }
         }
         const std::uint32_t ex[1] = {old_rm};
@@ -1089,6 +1302,7 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
         sess.current_room_oid = room->room_oid;
         const std::uint32_t ex[2] = {room->room_oid, room->max_players};
         send_async_reply(sess, kFlagChanScope, pkt.corr_id, 0x04u, ex);
+        broadcast_lobby_room_created(sess.current_channel_oid, sess.user_id, *room);
         return;
     }
 
@@ -1096,7 +1310,9 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
         const std::uint32_t roid =
             (pkt.payload.size() >= 4u) ? read_u32_be(pkt.payload.data()) : sess.current_room_oid;
         std::vector<std::uint32_t> notify_uids;
+        std::uint32_t rm_chan = sess.current_channel_oid;
         if (const GameRoom* rm = world_.find_room_by_oid(roid)) {
+            rm_chan = rm->channel_oid;
             for (const auto& m : rm->members) {
                 if (m.user_id != sess.user_id && m.transport == TransportKind::SnapUdp) {
                     notify_uids.push_back(m.user_id);
@@ -1107,20 +1323,26 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
         if (sess.current_room_oid == roid) {
             sess.current_room_oid = 0;
             sess.in_game = false;
+            sess.pending_leaves.clear();
         }
         std::vector<std::uint8_t> push_destroy;
         append_u32_be(push_destroy, roid);
         for (std::uint32_t uid : notify_uids) {
             if (SnapSession* ps = find_session_by_user(uid)) {
+                const bool was_in_game = ps->in_game;
                 if (ps->current_room_oid == roid) {
                     ps->current_room_oid = 0;
                     ps->in_game = false;
+                    ps->pending_leaves.clear();
                 }
-                send_reliable(*ps, 0u, 0u, 0x05u, sess.user_id, push_destroy);
+                if (!was_in_game) {
+                    send_reliable(*ps, 0u, 0u, 0x05u, sess.user_id, push_destroy);
+                }
             }
         }
         const std::uint32_t ex[1] = {roid};
         send_async_reply(sess, 0u, pkt.corr_id, 0x05u, ex);
+        broadcast_lobby_room_destroyed(rm_chan, sess.user_id, roid);
         return;
     }
 
@@ -1140,14 +1362,14 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
                 rm->max_players = std::clamp<std::uint32_t>(val, 1u, 4u);
             }
 
-            // Broadcast cmd 0x08 push (12B: [room_oid, fourcc, val]) to other SNAP room peers
+            // Broadcast cmd 0x08 push (12B: [room_oid, fourcc, val]) to non-in_game SNAP room peers
             std::vector<std::uint8_t> push12;
             append_u32_be(push12, rm->room_oid);
             append_u32_be(push12, fourcc);
             append_u32_be(push12, val);
             for (const auto& m : rm->members) {
                 if (m.user_id != sess.user_id && m.transport == TransportKind::SnapUdp) {
-                    if (SnapSession* ps = find_session_by_user(m.user_id)) {
+                    if (SnapSession* ps = find_session_by_user(m.user_id); ps && !ps->in_game) {
                         send_reliable(*ps, 0u, 0u, 0x08u, sess.user_id, push12);
                     }
                 }
@@ -1227,7 +1449,7 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
         return;
     }
 
-    case 0x0Bu: {  // List Rooms in Channel -> direct cmd = 0x0B (paginated <= 25 entries/packet, 12 + count * 36B)
+    case 0x0Bu: {  // List Rooms in Channel -> direct cmd = 0x0B (paginated <= 24 entries/packet -> 876B payload <= 896B datagram!)
         const std::uint32_t chan_oid =
             (pkt.payload.size() >= 4u && read_u32_be(pkt.payload.data()) != 0u) ? read_u32_be(pkt.payload.data())
                                                                                 : sess.current_channel_oid;
@@ -1240,8 +1462,8 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
             send_reliable(sess, kFlagChanScope, 0u, 0x0Bu, sess.session_id, out);
             return;
         }
-        for (std::size_t start = 0; start < rooms.size(); start += 25u) {
-            const std::size_t cnt = std::min<std::size_t>(25u, rooms.size() - start);
+        for (std::size_t start = 0; start < rooms.size(); start += 24u) {
+            const std::size_t cnt = std::min<std::size_t>(24u, rooms.size() - start);
             const bool more_pages = (start + cnt < rooms.size());
             std::vector<std::uint8_t> out;
             append_u32_be(out, chan_oid);
@@ -1262,34 +1484,39 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
         return;
     }
 
-    case 0x0Du: {  // Start / End Game Session (4B: [u32_be param] — 1=start, 0/0xF7E00001=return from game)
+    case 0x0Du: {  // Start / End Game Session (4B: [u32_be param] — 1=start, 0/0xF7E00001/0xF7C00001=return from game)
         const std::uint32_t param = (pkt.payload.size() >= 4u) ? read_u32_be(pkt.payload.data()) : 0u;
         if (param == 1u && sess.current_room_oid != 0) {
             sess.in_game = true;
+            sess.pending_leaves.clear();
             world_.start_match(sess.current_room_oid);
             if (GameRoom* rm = world_.find_room_by_oid(sess.current_room_oid)) {
                 for (auto& m : rm->members) {
                     if (m.user_id == sess.user_id) m.in_game_connected = true;
                 }
-                // Push cmd 0x0C game-session state to other SNAP room members
+                // Push cmd 0x0C game-session state ONLY to room peers not yet inside GAME.BIN!
+                // Once delivered, mark peer in_game so subsequent lobby callbacks are suppressed.
                 std::vector<std::uint8_t> push12;
                 append_u32_be(push12, rm->room_oid);
                 append_u32_be(push12, sess.user_id);
                 append_u32_be(push12, 1u);
                 for (const auto& m : rm->members) {
                     if (m.user_id != sess.user_id && m.transport == TransportKind::SnapUdp) {
-                        if (SnapSession* ps = find_session_by_user(m.user_id)) {
-                            ps->in_game = true;
+                        if (SnapSession* ps = find_session_by_user(m.user_id); ps && !ps->in_game) {
                             send_reliable(*ps, 0u, 0u, 0x0Cu, sess.user_id, push12);
+                            ps->in_game = true;
                         }
                     }
                 }
             }
         } else {
             sess.in_game = false;
+            bool retain_room = true;
             if (sess.current_room_oid != 0) {
                 const std::uint32_t finished_rm = sess.current_room_oid;
+                std::uint32_t rm_chan = sess.current_channel_oid;
                 if (GameRoom* rm = world_.find_room_by_oid(finished_rm)) {
+                    rm_chan = rm->channel_oid;
                     for (auto& m : rm->members) {
                         if (m.user_id == sess.user_id) m.in_game_connected = false;
                     }
@@ -1303,59 +1530,139 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
                         rm->match_started_ms = 0u;
                         rm->departed_members.clear();
                     }
+                    // In File 1 Scenario Mode (plaza_id == 1, obms01..obms05), scenarios return to Town/Area lobby.
+                    // In File 2 (all Plazas) and File 1 Free Mode (plaza_id == 2, obmf01..obmf20), players STAY in
+                    // their waiting room on 0xF7E00001 / 0xF7C00001!
+                    if (rm->game == GameTitle::File1 && rm->plaza_id == 1u) {
+                        retain_room = false;
+                    }
+                } else {
+                    retain_room = false;
                 }
-                // When returning from gameplay via 0x005843E0 (param == 0xF7E00001), detach room cleanly so the
-                // player lands back in lobby ready to join/create their next match without restarting PCSX2.
-                if (param == 0xF7E00001u) {
+
+                if ((param == 0xF7E00001u || param == 0xF7C00001u) && !retain_room) {
                     sess.current_room_oid = 0;
-                    world_.leave_room(finished_rm, sess.user_id);
+                    sess.pending_leaves.clear();
+                    const bool destroyed = world_.leave_room(finished_rm, sess.user_id);
+                    if (destroyed && rm_chan != 0) {
+                        broadcast_lobby_room_destroyed(rm_chan, sess.user_id, finished_rm);
+                    }
                 }
             }
+
+            // Reply to cmd 0x0D first, then flush any pending_leaves queued while GAME.BIN was active!
+            const std::uint32_t ex[1] = {0u};
+            send_async_reply(sess, 0u, pkt.corr_id, 0x0Du, ex);
+            if (!sess.pending_leaves.empty() && sess.current_room_oid != 0) {
+                const auto leaves = std::move(sess.pending_leaves);
+                sess.pending_leaves.clear();
+                for (std::uint32_t departed_uid : leaves) {
+                    std::vector<std::uint8_t> left4;
+                    append_u32_be(left4, departed_uid);
+                    send_reliable(sess, 0u, 0u, 0x07u, departed_uid, left4);
+                }
+            } else {
+                sess.pending_leaves.clear();
+            }
+            return;
         }
         const std::uint32_t ex[1] = {0u};
         send_async_reply(sess, 0u, pkt.corr_id, 0x0Du, ex);
         return;
     }
 
-    case 0x25u: {  // Find User -> direct cmd = 0x25 (32B)
+    case 0x25u: {  // Search Users (kkSearchUsers) -> direct cmd = 0x25 (12B hdr + N * 272B, <= 3 rows/page <= 876B)
         const std::string target_h =
             strip_snap_handle_dashes(read_fixed_cstr(pkt.payload.data(), std::min<std::size_t>(16u, pkt.payload.size())));
-        std::vector<std::uint8_t> out(16u, 0u);
-        std::memcpy(out.data(), target_h.data(), std::min<std::size_t>(15u, target_h.size()));
+        const std::uint32_t max_res =
+            (pkt.payload.size() >= 20u && read_u32_be(pkt.payload.data() + 16u) > 0u)
+                ? read_u32_be(pkt.payload.data() + 16u)
+                : 32u;
 
-        const SnapSession* found = nullptr;
+        struct UserHit {
+            std::string name;
+            std::uint32_t online = 0;
+            std::uint32_t area_oid = 0;
+            std::uint32_t room_oid = 0;
+            std::array<std::uint8_t, 240> profile{};
+        };
+        std::vector<UserHit> hits;
+
+        auto ci_eq = [](std::string_view a, std::string_view b) {
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                    std::tolower(static_cast<unsigned char>(b[i]))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         for (const auto& [sid, s] : sessions_) {
-            if (s.handle_16 == target_h || s.username == target_h) {
-                found = &s;
-                break;
+            if (!target_h.empty() && !ci_eq(s.handle_16, target_h) && !ci_eq(s.username, target_h)) continue;
+            if (target_h.empty() && s.game != sess.game) continue;
+            UserHit h;
+            h.name = !s.handle_16.empty() ? s.handle_16 : s.username;
+            h.online = s.in_game ? 2u : 1u;
+            h.area_oid = s.current_channel_oid;
+            h.room_oid = s.current_room_oid;
+            if (const AccountRecord* acc = world_.find_account_by_id(s.user_id)) h.profile = acc->profile;
+            hits.push_back(std::move(h));
+            if (hits.size() >= max_res) break;
+        }
+
+        if (hits.empty() && !target_h.empty()) {
+            if (const AccountRecord* acc = world_.find_account_by_name(target_h)) {
+                UserHit h;
+                h.name = acc->username;
+                h.online = 0u;
+                h.area_oid = 0u;
+                h.room_oid = 0u;
+                h.profile = acc->profile;
+                hits.push_back(std::move(h));
             }
         }
-        if (found) {
-            append_u32_be(out, found->in_game ? 2u : 1u);
-            append_u32_be(out, found->user_id);
-            append_u32_be(out, found->current_channel_oid);
-            append_u32_be(out, found->current_room_oid);
-        } else {
+
+        if (hits.empty()) {
+            std::vector<std::uint8_t> out;
             append_u32_be(out, 0u);
             append_u32_be(out, 0u);
             append_u32_be(out, 0u);
-            append_u32_be(out, 0u);
+            send_reliable(sess, kFlagChanScope, 0u, 0x25u, sess.session_id, out);
+            return;
         }
-        send_reliable(sess, kFlagChanScope, 0u, 0x25u, sess.session_id, out);
+
+        for (std::size_t start = 0; start < hits.size(); start += 3u) {
+            const std::size_t cnt = std::min<std::size_t>(3u, hits.size() - start);
+            const bool more_pages = (start + cnt < hits.size());
+            std::vector<std::uint8_t> out;
+            append_u32_be(out, 0u);
+            append_u32_be(out, static_cast<std::uint32_t>(hits.size()));
+            append_u32_be(out, static_cast<std::uint32_t>(cnt));
+            for (std::size_t i = 0; i < cnt; ++i) {
+                const auto& h = hits[start + i];
+                append_user_search_entry272(out, h.name, h.online, h.area_oid, h.room_oid, h.profile);
+            }
+            send_reliable(sess, kFlagChanScope, more_pages ? 1u : 0u, 0x25u, sess.session_id, out);
+        }
         return;
     }
 
-    case 0x10u: {  // Waiting-Room P2P Unicast Relay: [u32_be target_user_id][msg...]
+    case 0x10u: {  // Waiting-Room / Lobby Unicast Relay (CMD_SEND_TARGET): [u32_be target_uid][u32_be zero][msg...]
         if (pkt.payload.size() < 4u) return;
         const std::uint32_t target_uid = read_u32_be(pkt.payload.data());
         if (SnapSession* dst = find_session_by_user(target_uid)) {
             const std::uint16_t extra_flags = static_cast<std::uint16_t>(pkt.flags & (kFlagChanScope | kFlagChatTyped));
-            if ((pkt.flags & kFlagReliable) != 0u) {
-                // CRITICAL: hdr.session_id MUST be sender's user_id so netwk:0x00583440 identifies sender!
-                send_reliable(*dst, extra_flags, 0u, 0x10u, sess.user_id, pkt.payload);
-            } else {
-                send_unreliable(*dst, extra_flags, 0u, 0x10u, sess.user_id, pkt.payload);
+            // Suppress lobby/waiting-room unicasts if destination is inside GAME.BIN!
+            if (dst->in_game) return;
+            std::vector<std::uint8_t> fwd(pkt.payload.begin(), pkt.payload.end());
+            if (fwd.size() >= 8u) {
+                // Zero target session ID at +4..+7 before forwarding reliably (0x8000 | (flags & 0x1400))
+                std::memset(fwd.data() + 4u, 0, 4u);
             }
+            // CRITICAL: hdr.session_id MUST be sender's user_id so netwk:0x00583440 identifies sender!
+            send_reliable(*dst, extra_flags, 0u, 0x10u, sess.user_id, fwd);
         }
         return;
     }
@@ -1364,7 +1671,7 @@ void SnapService::handle_session_packet(SnapSession& sess, const WirePacket& pkt
         if ((pkt.flags & kFlagChatTyped) != 0u) {
             const bool is_chan_chat = (pkt.flags & kFlagChanScope) != 0u;
             for (auto& [sid, peer] : sessions_) {
-                if (peer.user_id == sess.user_id) continue;
+                if (peer.user_id == sess.user_id || peer.in_game) continue;
                 if (is_chan_chat && peer.current_channel_oid == sess.current_channel_oid &&
                     sess.current_channel_oid != 0) {
                     send_reliable(peer,

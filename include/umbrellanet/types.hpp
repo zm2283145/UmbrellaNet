@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -25,6 +26,30 @@ enum class TransportKind : std::uint8_t {
 };
 
 using LogCallback = std::function<void(const std::string& line)>;
+
+struct TeammateClearInfo {
+    std::string name;
+    std::uint8_t alive_status = 0;  // 0 = dead / absent, >0 = survived
+    std::uint8_t character_id = 0;  // 0..7 = Kevin..Cindy
+};
+
+struct MatchClearRecord {
+    GameTitle game = GameTitle::File1;
+    bool cleared = true;                  // body[0] != 0 on retail app01 (0x63, 0x01)
+    std::uint8_t mode = 0;                // F1: 0=Scenario Mode, 1=Free Mode; F2: rank_kind
+    std::uint8_t scenario_id = 0;         // body[2]
+    std::uint8_t difficulty = 0;          // Preserved alias / JP difficulty
+    std::string login;                    // Submitter SNAP login / handle
+    std::string gamesess;                 // JP session ID or login alias
+    std::uint8_t alive_status = 1;        // Player alive/clear status byte
+    std::uint8_t character_id = 0;        // 0..7 = Kevin..Cindy
+    std::uint32_t clear_time_frames = 0;  // 30 fps ticks
+    std::uint32_t result_points = 0;
+    std::array<TeammateClearInfo, 3> teammates{};
+    std::array<std::uint32_t, 8> net_diagnostics{};
+    std::vector<std::string> players;
+    std::uint64_t recorded_ms = 0;
+};
 
 struct ServerOptions {
     std::string bind_ip = "0.0.0.0";
@@ -60,6 +85,11 @@ struct ServerOptions {
     // Returns true if registration/authentication is allowed.
     using AccountDbCallback = std::function<bool(std::string_view username, std::string_view password, bool is_register)>;
     AccountDbCallback account_db_callback;
+
+    // Optional JSON file persistence path & external DB hook for 0x6301 / JP match rankings.
+    std::string rankings_json_path;
+    using MatchResultCallback = std::function<void(const MatchClearRecord& record)>;
+    MatchResultCallback match_result_callback;
 
     std::string f1_top_infor =
         "<BODY><LF=1><SIZE=3><COLOR=3><CENTER>UmbrellaNet - Resident Evil Outbreak<BR>"

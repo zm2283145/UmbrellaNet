@@ -204,6 +204,7 @@ bool UmbrellaNetServer::start(std::string* error) {
         if (game == GameTitle::File2 && jp_f2_) jp_f2_->send_mcsls_to_relay_conn(relay_cid, jp_frame);
     };
     world_.set_sinks(std::move(sinks));
+    world_.set_rankings_persistence(opts_.rankings_json_path, opts_.match_result_callback);
 
     ports_ = BoundPorts{};
 
@@ -818,9 +819,13 @@ HttpPortal::AdminApiResponse UmbrellaNetServer::handle_admin_api_locked(std::str
             if (i > 0) oss << ",";
             const auto& r = recs[recs.size() - 1u - i];
             oss << "{"
+                << "\"login\":\"" << json_escape(!r.login.empty() ? r.login : r.gamesess) << "\","
                 << "\"gamesess\":\"" << json_escape(r.gamesess) << "\","
+                << "\"cleared\":" << (r.cleared ? "true" : "false") << ","
+                << "\"mode\":" << static_cast<unsigned>(r.mode) << ","
                 << "\"scenario_id\":" << static_cast<unsigned>(r.scenario_id) << ","
                 << "\"difficulty\":" << static_cast<unsigned>(r.difficulty) << ","
+                << "\"character_id\":" << static_cast<unsigned>(r.character_id) << ","
                 << "\"clear_time_frames\":" << r.clear_time_frames << ","
                 << "\"result_points\":" << r.result_points
                 << "}";
